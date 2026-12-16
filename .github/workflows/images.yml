@@ -1,0 +1,178 @@
+name: images
+
+on:
+  pull_request:
+    paths:
+      - "adapters/**"
+      - ".github/workflows/images.yml"
+  push:
+    branches: [main]
+    paths:
+      - "adapters/**"
+
+permissions: {}
+
+# PRs: a new push supersedes the previous run. main: every push gets its own run
+# (grouping would let GitHub drop pending runs, and their adapters would never be built).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      adapters: ${{ steps.find.outputs.adapters }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: find
+        run: |
+          # Adapters with a Dockerfile whose directory changed. Names are validated
+          # because they flow into image names and shell commands later on.
+          adapters=$(
+            git diff --name-only "$BASE" "$GITHUB_SHA" -- adapters/ \
+              | cut -d/ -f2 | sort -u \
+              | while read -r name; do
+                  if [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && -f "adapters/$name/Dockerfile" ]]; then
+                    echo "$name"
+                  fi
+                done \
+              | jq -Rsc 'split("\n") | map(select(length > 0))'
+          )
+          echo "adapters=$adapters" >> "$GITHUB_OUTPUT"
+          echo "Changed adapters: $adapters"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.adapters != '[]'
+    name: build (${{ matrix.adapter }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # keyless cosign signing
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: ${{ fromJSON(needs.changes.outputs.adapters) }}
+    env:
+      ADAPTER: ${{ matrix.adapter }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/vante-adapter-${{ matrix.adapter }}
+      PUSH: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: meta
+        run: |
+          tag=$(tr -d '[:space:]' < "adapters/$ADAPTER/VERSION")
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*-r[0-9]+$ ]]; then
+            echo "::error file=adapters/$ADAPTER/VERSION::expected <tool-version>-r<rev>, got '$tag'"
+            exit 1
+          fi
+          # Tags are immutable: a changed adapter needs a new VERSION.
+          base_tag=$(git show "$BASE:adapters/$ADAPTER/VERSION" 2>/dev/null | tr -d '[:space:]' || true)
+          if [[ "$base_tag" == "$tag" ]]; then
+            echo "::error file=adapters/$ADAPTER/VERSION::adapters/$ADAPTER changed but VERSION is still '$tag'; bump it"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: env.PUSH == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$TAG already exists; tags are immutable, bump adapters/$ADAPTER/VERSION"
+            exit 1
+          fi
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: adapters/${{ matrix.adapter }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ steps.meta.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+      - if: env.PUSH == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  update-lock:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # One lock update at a time. A newer pending run may replace an older one,
+    # which is fine: the lock is regenerated from the latest main and the registry.
+    concurrency:
+      group: images-lock
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # Pin every adapter's current VERSION tag to its registry digest.
+          lock=src/vante/images.lock
+          new=$(mktemp)
+          sed '/^\[images\]$/q' "$lock" > "$new"
+          for dir in adapters/*/; do
+            name=$(basename "$dir")
+            [[ -f "$dir/Dockerfile" && -f "$dir/VERSION" ]] || continue
+            tag=$(tr -d '[:space:]' < "$dir/VERSION")
+            image="ghcr.io/$OWNER/vante-adapter-$name"
+            if digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' | jq -er .digest); then
+              echo "$name = \"$image:$tag@$digest\"" >> "$new"
+            elif grep "^$name = " "$lock" >> "$new"; then
+              echo "::warning::$image:$tag not found; keeping the previous pin for $name"
+            else
+              echo "::warning::$image:$tag not found; $name stays unpinned"
+            fi
+          done
+          mv "$new" "$lock"
+          git diff -- "$lock"
+      # RELEASE_TOKEN so the PR triggers CI (see release.yml).
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ secrets.RELEASE_TOKEN }}
+          branch: bot/images-lock
+          delete-branch: true
+          sign-commits: true
+          add-paths: src/vante/images.lock
+          commit-message: "chore(images): pin updated adapter image digests"
+          title: "chore(images): pin updated adapter image digests"
+          body: |
+            Regenerates `src/vante/images.lock` from the adapter `VERSION` files on `main` and their digests in GHCR.
+
+            Opened by the `images` workflow.
