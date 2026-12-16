@@ -1,0 +1,109 @@
+# vante
+
+vante (from *advantage*) is an agent harness for OSINT work: a lead agent and specialist subagents collect, link and reason over open-source intelligence inside a persistent workspace that an analyst steers from the command line.
+
+## Workspace
+
+**Project**:
+A case workspace that holds one shared knowledge base and any number of investigations into the same subject.
+_Avoid_: Workspace, case file, engagement
+
+**Investigation**:
+A scoped line of inquiry inside a project, with its own seeds, leads, sessions and reports, that sees the whole project's knowledge.
+_Avoid_: Run, job, task, scan
+
+**Seed**:
+A typed starting entity given to an investigation by the analyst, such as `email:jane@acme.com`.
+_Avoid_: Target, input, query
+
+**Proposed entity**:
+An entity the lead agent pulled out of the analyst's free text, which only counts as data once the analyst confirms it.
+_Avoid_: Draft seed, suggestion
+
+**Analyst**:
+The human who runs vante, steers investigations and confirms claims and leads.
+_Avoid_: User (when the investigative role is meant), operator
+
+## Knowledge
+
+**Entity**:
+A typed thing in the knowledge base, for example a Person, Organization, Username, Account, Email, Domain, IP, Certificate, URL or Document.
+_Avoid_: Node, object, artifact (for this meaning)
+
+**Relation**:
+A typed, directed link between two entities, for example `resolves_to`, `registered`, `employed_by` or `uses_alias`.
+_Avoid_: Edge, link, connection
+
+**Evidence**:
+The record of where a piece of knowledge came from: an adapter run, an analyst input or a note, with its time, source and artifact.
+_Avoid_: Source, proof, log entry
+
+**Artifact**:
+A raw, content-addressed capture kept as evidence, such as a tool's raw output, an API response or a page capture.
+_Avoid_: Attachment, file, dump
+
+**Fact**:
+An entity or relation that rests directly on evidence.
+_Avoid_: Finding (when the epistemic status matters)
+
+**Claim**:
+An inference or LLM extraction, with a confidence score and the evidence it rests on, which only becomes a fact when the analyst confirms it.
+_Avoid_: Hypothesis, guess, finding
+
+**Merge**:
+Folding two entities that are the same thing into one. It happens automatically only on identical normalized hard identifiers; any other identity match is a claim.
+_Avoid_: Dedupe, link, resolve
+
+## Work
+
+**Lead**:
+A proposed next step: a specialist or adapter to run against an entity, with a rationale, an estimated cost and a scope. Lifecycle: proposed → approved → running → done or dismissed.
+_Avoid_: Task, suggestion, next step, pivot
+
+**Auto-approve policy**:
+A rule that approves leads matching certain conditions (for example passive and below a cost threshold) without asking the analyst.
+_Avoid_: Autopilot, auto mode
+
+**Budget**:
+The maximum cost an investigation or lead may spend. Cost means LLM tokens plus paid API calls plus adapter runs.
+_Avoid_: Quota, limit
+
+**Scope**:
+Whether a lead is passive (only queries third-party sources) or active (touches systems the subject owns). Active scope must be enabled explicitly.
+_Avoid_: Mode, aggressiveness
+
+## Agents
+
+**Lead agent**:
+The one agent that talks with the analyst, keeps the brief, triages leads and delegates. It never collects data itself.
+_Avoid_: Orchestrator, main agent, supervisor
+
+**Specialist**:
+A subagent defined in a config file, with a prompt, the entity types it accepts and the adapters it may use (for example `email-recon` or `infra-mapper`).
+_Avoid_: Worker, tool agent, subagent (when a defined role is meant)
+
+**Brief**:
+The lead agent's rolling summary of an investigation: key entities, open questions and the state of the lead backlog.
+_Avoid_: Memory, context, summary
+
+**Blackboard**:
+The project knowledge base in its role as the coordination medium. Specialists watch it for entity types they accept and propose leads.
+_Avoid_: Event bus, queue
+
+## Collection
+
+**Adapter**:
+The unit that queries one source or tool and returns entities, relations and evidence in vante's schema.
+_Avoid_: Plugin, module, integration, connector
+
+**Container adapter**:
+An adapter that runs an external tool (for example holehe or maigret) inside a vante-maintained container image.
+_Avoid_: Docker tool, tool image
+
+**Native adapter**:
+An adapter that queries a plain HTTP API (for example RDAP or crt.sh) inside vante itself.
+_Avoid_: Built-in tool, API plugin
+
+**Egress**:
+The network route an adapter's traffic takes, for example direct or through a configured proxy. It is recorded with the evidence.
+_Avoid_: Network mode, exit
