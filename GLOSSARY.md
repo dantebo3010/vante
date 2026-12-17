@@ -125,12 +125,24 @@ One execution of an adapter against a batch of input entities. It is the evidenc
 _Avoid_: Job, scan, execution
 
 **Adapter manifest**:
-An adapter's description of itself: its name and version, the entity types it accepts and produces, its scope, whether it takes a batch, and its timeout.
+An adapter's description of itself: its name and version, the entity types it accepts and produces, its scope, whether it takes a batch, and its timeout. It also lists the API keys it requires and whether it can run behind a proxy. A container adapter's manifest adds its image and resource limits but has no version: a container adapter's version comes from its pinned image tag.
 _Avoid_: Descriptor, metadata, spec
 
 **Run context**:
-What the runner hands one adapter run: the input entities with their vante IDs, the artifact directory, the HTTP client set up with the egress, and the adapter's settings.
+What the runner hands one adapter run: the input entities with their vante IDs, the run directory, the HTTP client set up with the egress, and the adapter's settings.
 _Avoid_: Job, request, environment
+
+**Container runner**:
+The part of vante that executes a container adapter's run: it starts the pinned image with the hardening flags, passes the input on stdin, reads the contract records from stdout, and kills the container on timeout or cancellation.
+_Avoid_: Executor, launcher, sandbox
+
+**Run directory**:
+The directory under the project that a container adapter run's container gets mounted at `/artifacts`. The run writes its raw captures there, vante stores them as artifacts, and then removes the directory.
+_Avoid_: Temp dir, scratch dir, artifact directory
+
+**Hardening exception**:
+A departure from the fixed container hardening (read-only root, dropped capabilities, the analyst's UID, the mounts, the network) that an adapter declares in its manifest. Config can't create one; `vante doctor` and `vante tools info` show it.
+_Avoid_: Override, privilege, escape hatch
 
 **Native adapter**:
 An adapter that queries a plain HTTP API (for example RDAP or crt.sh) inside vante itself.
@@ -139,6 +151,14 @@ _Avoid_: Built-in tool, API plugin
 **Egress**:
 The network route an adapter's traffic takes, for example direct or through a configured proxy. It is recorded with the evidence.
 _Avoid_: Network mode, exit
+
+**Egress profile**:
+A named egress defined in the global config: the built-in `direct`, or a proxy URL such as `socks5h://127.0.0.1:9050`. Any config layer selects one by name, and evidence records its name and proxy scheme. A *proxy profile* is any egress profile other than `direct`.
+_Avoid_: Proxy setting, network profile
+
+**Egress forwarder**:
+A relay container vante starts for each proxied container adapter run. It is the only thing the tool's container can reach, and it passes the traffic on to the egress profile's proxy.
+_Avoid_: Sidecar, proxy container, gateway
 
 **Contract record**:
 One line of an adapter's JSONL output: a header, entity, relation, claim or artifact record.
