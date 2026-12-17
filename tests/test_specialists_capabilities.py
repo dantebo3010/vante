@@ -1,0 +1,627 @@
+"""Specialist capabilities and effective allowlists (ADR-0020, ADR-0023, ADR-0024)."""
+
+from pathlib import Path
+from types import ModuleType
+from typing import override
+
+import pytest
+from fake_containers import FakeContainerCli
+from keyring.backend import KeyringBackend
+from pydantic import SecretStr
+
+from vante.adapters.base import RunnerError
+from vante.adapters.registry import Registry, load_registry
+from vante.config import Config, ContainerSettings, EgressProfile, EgressSettings
+from vante.container_runner import Completed
+from vante.schema import EntityType
+from vante.specialists import (
+    AdapterState,
+    SessionPulls,
+    Specialist,
+    UnknownSpecialistError,
+    bundled_specialists,
+    specialist_capabilities,
+)
+
+REGISTRY_FIXTURES = Path(__file__).parent / "fixtures" / "registry"
+SUBFINDER = "ghcr.io/jslaw42/vante-adapter-subfinder@sha256:" + "ab" * 32
+FORWARDER = "ghcr.io/jslaw42/vante-adapter-egress-forwarder@sha256:" + "11" * 32
+HOLEHE = "ghcr.io/jslaw42/vante-adapter-holehe@sha256:" + "cd" * 32
+
+
+def fixture_registry() -> Registry:
+    return load_registry(
+        adapters_dir=REGISTRY_FIXTURES / "adapters",
+        lock=REGISTRY_FIXTURES / "images.lock",
+    )
+
+
+def registry_with_lock(tmp_path: Path, lock_text: str) -> Registry:
+    lock = tmp_path / "images.lock"
+    lock.write_text(lock_text, encoding="utf-8")
+    return load_registry(adapters_dir=REGISTRY_FIXTURES / "adapters", lock=lock)
+
+
+def pinned_holehe_registry(tmp_path: Path, *, required_keys: str = '["hibp"]') -> Registry:
+    adapters_dir = tmp_path / "adapters"
+    for name in ("subfinder", "holehe"):
+        (adapters_dir / name).mkdir(parents=True)
+        text = (REGISTRY_FIXTURES / "adapters" / name / "manifest.toml").read_text()
+        if name == "holehe":
+            text = text.replace('required_keys = ["hibp"]', f"required_keys = {required_keys}")
+        (adapters_dir / name / "manifest.toml").write_text(text)
+    repo = "ghcr.io/jslaw42/vante-adapter"
+    lock = tmp_path / "images.lock"
+    lock.write_text(
+        "[images]\n"
+        f'egress-forwarder = "{repo}-egress-forwarder:1.0.0-aaaaaaaaaaaa@sha256:{"11" * 32}"\n'
+        f'subfinder = "{repo}-subfinder:2.6.7-0123456789ab@sha256:{"ab" * 32}"\n'
+        f'holehe = "{repo}-holehe:1.61.0-bbbbbbbbbbbb@sha256:{"cd" * 32}"\n',
+        encoding="utf-8",
+    )
+    return load_registry(adapters_dir=adapters_dir, lock=lock)
+
+
+def proxied_config(
+    *, pins: dict[str, str] | None = None, keys: dict[str, str] | None = None
+) -> Config:
+    return Config(
+        egress=EgressSettings(
+            profile="tor",
+            profiles={"tor": EgressProfile(url="socks5h://127.0.0.1:9050")},
+            adapters=pins or {},
+        ),
+        keys={k: SecretStr(v) for k, v in (keys or {}).items()},
+    )
+
+
+def make_specialist(name: str, accepts: set[EntityType], adapters: tuple[str, ...]) -> Specialist:
+    return Specialist(
+        name=name,
+        description=f"{name} specialist",
+        accepts=frozenset(accepts),
+        adapters=adapters,
+        prompt=f"Run {', '.join(adapters)} and report.",
+    )
+
+
+async def test_all_adapters_runnable_when_images_are_pulled() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli()
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    assert mapper.specialist.name == "infra-mapper"
+    assert mapper.enabled is True
+    assert mapper.disabled_reason is None
+    assert [(a.name, a.state) for a in mapper.adapters] == [
+        ("dns", AdapterState.RUNNABLE),
+        ("subfinder", AdapterState.RUNNABLE),
+    ]
+    assert [a.name for a in mapper.proposing_allowlist] == [
+        "dns",
+        "subfinder",
+    ]
+    assert [a.name for a in mapper.starting_allowlist] == [
+        "dns",
+        "subfinder",
+    ]
+    [in_session] = await specialist_capabilities(
+        Config(), registry, cli, specialists=specialists, session=SessionPulls()
+    )
+    assert [a.name for a in in_session.starting_allowlist] == ["dns", "subfinder"]
+
+
+async def test_missing_pinned_image_is_pullable_on_proposing_and_off_outside_session() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli(missing_images={SUBFINDER})
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    assert mapper.enabled is True
+    assert [(a.name, a.state) for a in mapper.adapters] == [
+        ("dns", AdapterState.RUNNABLE),
+        ("subfinder", AdapterState.PULLABLE),
+    ]
+
+    proposing = mapper.proposing_allowlist
+    assert [(a.name, a.state, a.pullable) for a in proposing] == [
+        ("dns", AdapterState.RUNNABLE, False),
+        ("subfinder", AdapterState.PULLABLE, True),
+    ]
+
+    outside = mapper.starting_allowlist
+    assert [a.name for a in outside] == ["dns"]
+
+    [unapproved] = await specialist_capabilities(
+        Config(), registry, cli, specialists=specialists, session=SessionPulls()
+    )
+    assert [a.name for a in unapproved.starting_allowlist] == ["dns"]
+
+    [approved] = await specialist_capabilities(
+        Config(),
+        registry,
+        cli,
+        specialists=specialists,
+        session=SessionPulls(approved=frozenset({"subfinder"})),
+    )
+    assert [(a.name, a.state) for a in approved.starting_allowlist] == [
+        ("dns", AdapterState.RUNNABLE),
+        ("subfinder", AdapterState.PULLABLE),
+    ]
+    assert cli.pulls == []
+
+
+async def test_declined_pullable_adapter_is_unavailable_until_pulled() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli(missing_images={SUBFINDER})
+    declined = SessionPulls(declined=frozenset({"subfinder"}))
+
+    [declined_cap] = await specialist_capabilities(
+        Config(), registry, cli, specialists=specialists, session=declined
+    )
+    by_name = {a.name: a for a in declined_cap.adapters}
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason == "the analyst declined to pull it this session"
+    assert [a.name for a in declined_cap.proposing_allowlist] == ["dns"]
+    assert [a.name for a in declined_cap.starting_allowlist] == ["dns"]
+
+    # If the image was pulled meanwhile (e.g. via `vante tools pull`), a fresh check sees it
+    # as runnable.
+    cli.missing_images.discard(SUBFINDER)
+    [pulled_cap] = await specialist_capabilities(
+        Config(), registry, cli, specialists=specialists, session=declined
+    )
+    assert {a.name: a.state for a in pulled_cap.adapters}["subfinder"] is AdapterState.RUNNABLE
+
+
+async def test_declining_the_only_pullable_adapter_disables_the_specialist() -> None:
+    registry = fixture_registry()
+    subfinder_only = make_specialist("sub-only", {EntityType.DOMAIN}, ("subfinder",))
+    cli = FakeContainerCli(missing_images={SUBFINDER})
+
+    [cap] = await specialist_capabilities(
+        Config(),
+        registry,
+        cli,
+        specialists={"sub-only": subfinder_only},
+        session=SessionPulls(declined=frozenset({"subfinder"})),
+    )
+
+    assert cap.enabled is False
+    assert cap.disabled_reason == (
+        "no runnable or pullable adapters (subfinder: the analyst declined to pull it this session)"
+    )
+    assert cap.proposing_allowlist == ()
+    assert cap.starting_allowlist == ()
+    assert cap.effective_accepts == frozenset()
+
+
+def test_session_pulls_refuse_an_adapter_both_approved_and_declined() -> None:
+    with pytest.raises(ValueError, match="subfinder"):
+        SessionPulls(approved=frozenset({"subfinder"}), declined=frozenset({"subfinder"}))
+
+
+async def test_unpinned_container_adapter_is_unavailable(tmp_path: Path) -> None:
+    registry = registry_with_lock(tmp_path, "[images]\n")
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli()
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason is not None
+    assert "images.lock" in by_name["subfinder"].reason
+    assert [a.name for a in mapper.proposing_allowlist] == ["dns"]
+    assert [a.name for a in mapper.starting_allowlist] == ["dns"]
+
+
+async def test_specialist_with_no_runnable_or_pullable_adapters_is_disabled_with_reason(
+    tmp_path: Path,
+) -> None:
+    registry = registry_with_lock(tmp_path, "[images]\n")
+    subfinder_only = make_specialist("infra-mapper", {EntityType.DOMAIN}, ("subfinder",))
+    cli = FakeContainerCli()
+
+    [mapper] = await specialist_capabilities(
+        Config(), registry, cli, specialists={"infra-mapper": subfinder_only}
+    )
+
+    assert mapper.enabled is False
+    assert mapper.disabled_reason is not None
+    assert "subfinder" in mapper.disabled_reason
+    assert mapper.proposing_allowlist == ()
+    assert mapper.starting_allowlist == ()
+    assert mapper.effective_accepts == frozenset()
+
+
+async def test_specialist_with_only_pullable_adapter_is_still_enabled_for_proposing() -> None:
+    registry = fixture_registry()
+    subfinder_only = make_specialist("sub-only", {EntityType.DOMAIN}, ("subfinder",))
+    cli = FakeContainerCli(missing_images={SUBFINDER})
+
+    [cap] = await specialist_capabilities(
+        Config(), registry, cli, specialists={"sub-only": subfinder_only}
+    )
+
+    assert cap.enabled is True
+    assert cap.disabled_reason is None
+    assert [(a.name, a.state) for a in cap.proposing_allowlist] == [
+        ("subfinder", AdapterState.PULLABLE)
+    ]
+    assert cap.starting_allowlist == ()
+    assert cap.effective_accepts == frozenset({EntityType.DOMAIN})
+
+
+async def test_missing_required_key_makes_adapter_unavailable_until_provided(
+    tmp_path: Path, fake_keyring: KeyringBackend
+) -> None:
+    registry = pinned_holehe_registry(tmp_path, required_keys='["hibp"]')
+    email_recon = make_specialist("email-recon", {EntityType.EMAIL}, ("holehe",))
+    cli = FakeContainerCli()
+
+    [without_key] = await specialist_capabilities(
+        Config(), registry, cli, specialists={"email-recon": email_recon}
+    )
+    assert without_key.enabled is False
+    assert without_key.adapters[0].state is AdapterState.UNAVAILABLE
+    assert without_key.adapters[0].reason is not None
+    assert "hibp" in without_key.adapters[0].reason
+
+    config_with_key = Config(keys={"hibp": SecretStr("secret-key")})
+    [from_config] = await specialist_capabilities(
+        config_with_key, registry, cli, specialists={"email-recon": email_recon}
+    )
+    assert from_config.enabled is True
+    assert from_config.adapters[0].state is AdapterState.RUNNABLE
+
+    fake_keyring.set_password("vante", "keys.hibp", "from-keychain")
+    [from_keychain] = await specialist_capabilities(
+        Config(), registry, cli, specialists={"email-recon": email_recon}
+    )
+    assert from_keychain.enabled is True
+    assert from_keychain.adapters[0].state is AdapterState.RUNNABLE
+
+
+async def test_unproxyable_adapter_is_unavailable_behind_proxy_unless_pinned_direct(
+    tmp_path: Path,
+) -> None:
+    registry = pinned_holehe_registry(tmp_path, required_keys="[]")
+    email_recon = make_specialist("email-recon", {EntityType.EMAIL}, ("holehe",))
+    cli = FakeContainerCli()
+
+    [behind_proxy] = await specialist_capabilities(
+        proxied_config(), registry, cli, specialists={"email-recon": email_recon}
+    )
+    assert behind_proxy.enabled is False
+    assert behind_proxy.adapters[0].state is AdapterState.UNAVAILABLE
+    assert behind_proxy.adapters[0].reason is not None
+    assert "tor" in behind_proxy.adapters[0].reason
+
+    [pinned_direct] = await specialist_capabilities(
+        proxied_config(pins={"holehe": "direct"}),
+        registry,
+        cli,
+        specialists={"email-recon": email_recon},
+    )
+    assert pinned_direct.enabled is True
+    assert pinned_direct.adapters[0].state is AdapterState.RUNNABLE
+
+
+async def test_proxied_container_adapter_needs_egress_forwarder_image(tmp_path: Path) -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli(missing_images={FORWARDER})
+
+    [mapper] = await specialist_capabilities(
+        proxied_config(), registry, cli, specialists=specialists
+    )
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason is not None
+    assert "egress-forwarder" in by_name["subfinder"].reason
+
+    repo = "ghcr.io/jslaw42/vante-adapter"
+    unpinned_forwarder = registry_with_lock(
+        tmp_path,
+        f'[images]\nsubfinder = "{repo}-subfinder:2.6.7-0123456789ab@sha256:{"ab" * 32}"\n',
+    )
+    [unpinned_cap] = await specialist_capabilities(
+        proxied_config(), unpinned_forwarder, FakeContainerCli(), specialists=specialists
+    )
+    sub = {a.name: a for a in unpinned_cap.adapters}["subfinder"]
+    assert sub.state is AdapterState.UNAVAILABLE
+    assert sub.reason is not None
+    assert "egress-forwarder" in sub.reason
+
+
+async def test_missing_container_cli_makes_container_adapters_unavailable_but_keeps_native() -> (
+    None
+):
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli(not_installed=True)
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    assert mapper.enabled is True
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason is not None
+    assert "docker" in by_name["subfinder"].reason
+
+
+async def test_project_config_specialists_list_selects_enabled_specialists() -> None:
+    registry = fixture_registry()
+    all_specialists = {
+        "infra-mapper": make_specialist("infra-mapper", {EntityType.DOMAIN}, ("dns", "subfinder")),
+        "sub-only": make_specialist("sub-only", {EntityType.DOMAIN}, ("subfinder",)),
+    }
+    cli = FakeContainerCli()
+
+    caps = await specialist_capabilities(
+        Config(specialists=("infra-mapper",)),
+        registry,
+        cli,
+        specialists=all_specialists,
+    )
+    by_name = {c.specialist.name: c for c in caps}
+    assert by_name["infra-mapper"].enabled is True
+    assert by_name["sub-only"].enabled is False
+    assert by_name["sub-only"].disabled_reason is not None
+    assert "config" in by_name["sub-only"].disabled_reason
+    assert by_name["sub-only"].proposing_allowlist == ()
+    assert by_name["sub-only"].effective_accepts == frozenset()
+
+    none_caps = await specialist_capabilities(
+        Config(specialists=()),
+        registry,
+        cli,
+        specialists=all_specialists,
+    )
+    assert all(not c.enabled for c in none_caps)
+
+
+async def test_unknown_specialists_in_config_are_all_refused_naming_their_source() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+
+    with pytest.raises(UnknownSpecialistError) as caught:
+        await specialist_capabilities(
+            Config(specialists=("infra-maper", "infra-mapper", "email-recon")),
+            registry,
+            FakeContainerCli(),
+            specialists=specialists,
+            source=lambda key: "project config /case/vante.toml" if key == "specialists" else None,
+        )
+
+    assert str(caught.value) == (
+        "specialists in project config /case/vante.toml names unknown specialists "
+        "'infra-maper', 'email-recon'; known specialists: infra-mapper"
+    )
+
+
+async def test_deselected_specialist_names_the_config_source_that_left_it_out() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+
+    [mapper] = await specialist_capabilities(
+        Config(specialists=()),
+        registry,
+        FakeContainerCli(),
+        specialists=specialists,
+        source=lambda key: "VANTE_SPECIALISTS" if key == "specialists" else None,
+    )
+
+    assert mapper.enabled is False
+    assert mapper.disabled_reason == "not selected by specialists in VANTE_SPECIALISTS"
+
+
+async def test_effective_accepts_narrows_to_types_an_adapter_for_proposing_takes() -> None:
+    registry = fixture_registry()
+    mixed = make_specialist(
+        "mixed",
+        {EntityType.DOMAIN, EntityType.EMAIL},
+        ("dns", "holehe"),
+    )
+
+    [cap] = await specialist_capabilities(
+        Config(), registry, FakeContainerCli(), specialists={"mixed": mixed}
+    )
+
+    assert cap.enabled is True
+    assert cap.effective_accepts == frozenset({EntityType.DOMAIN})
+
+
+def test_capabilities_submodule_stays_importable_as_a_module() -> None:
+    import vante.specialists.capabilities as module
+
+    assert isinstance(module, ModuleType)
+    assert module.AdapterState is AdapterState
+
+
+async def test_dead_container_daemon_makes_container_adapters_unavailable_not_pullable() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    down = Completed(
+        exit_status=1,
+        stdout="",
+        stderr="Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+        "Is the docker daemon running?\n",
+    )
+    # A dead daemon fails `image inspect` just as a missing image does.
+    cli = FakeContainerCli(results={"info": down}, missing_images={SUBFINDER})
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason == (
+        "docker's daemon doesn't answer: Cannot connect to the Docker daemon at "
+        "unix:///var/run/docker.sock. Is the docker daemon running?"
+    )
+    assert [a.name for a in mapper.proposing_allowlist] == ["dns"]
+
+
+async def test_https_proxy_makes_container_adapters_unavailable_but_keeps_native() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    config = Config(
+        egress=EgressSettings(
+            profile="corp", profiles={"corp": EgressProfile(url="https://proxy.example:8443")}
+        )
+    )
+
+    [mapper] = await specialist_capabilities(
+        config, registry, FakeContainerCli(), specialists=specialists
+    )
+
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason == (
+        "container adapters can't use the https:// proxy of egress profile corp yet; pin it to "
+        'an http:// or socks5h:// profile, or to direct: [egress.adapters] subfinder = "direct"'
+    )
+
+
+PODMAN_INFO = {
+    "host": {"os": "linux", "security": {"rootless": True}},
+    "version": {"Version": "5.6.1"},
+}
+
+
+@pytest.mark.parametrize("binary", ["podman", "/usr/local/bin/docker"])
+async def test_proxy_profile_under_podman_makes_container_adapters_unavailable(
+    binary: str,
+) -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    cli = FakeContainerCli(info=PODMAN_INFO)
+    proxied = proxied_config().model_copy(
+        update={"container": ContainerSettings(cli=binary)}, deep=True
+    )
+
+    [mapper] = await specialist_capabilities(proxied, registry, cli, specialists=specialists)
+
+    by_name = {a.name: a for a in mapper.adapters}
+    assert by_name["dns"].state is AdapterState.RUNNABLE
+    assert by_name["subfinder"].state is AdapterState.UNAVAILABLE
+    assert by_name["subfinder"].reason == (
+        "vante doesn't support proxied container runs on Podman yet; pin it to direct: "
+        '[egress.adapters] subfinder = "direct"'
+    )
+
+    pinned = proxied_config(pins={"subfinder": "direct"}).model_copy(
+        update={"container": ContainerSettings(cli=binary)}, deep=True
+    )
+    [direct] = await specialist_capabilities(pinned, registry, cli, specialists=specialists)
+    assert {a.name: a.state for a in direct.adapters}["subfinder"] is AdapterState.RUNNABLE
+
+
+async def test_proxy_variable_under_direct_egress_makes_every_adapter_unavailable() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    env = {"HTTPS_PROXY": "http://corp:3128"}
+    refusal = (
+        "HTTPS_PROXY is set, but the egress is direct: the run would bypass that proxy and "
+        "expose your address. Unset it, or define an egress profile for the proxy and select it."
+    )
+
+    [mapper] = await specialist_capabilities(
+        Config(), registry, FakeContainerCli(), specialists=specialists, env=env
+    )
+
+    assert [(a.name, a.state, a.reason) for a in mapper.adapters] == [
+        ("dns", AdapterState.UNAVAILABLE, refusal),
+        ("subfinder", AdapterState.UNAVAILABLE, refusal),
+    ]
+    assert mapper.enabled is False
+
+    # A proxy profile ignores the variables, as `run_adapter` does.
+    [proxied] = await specialist_capabilities(
+        proxied_config(), registry, FakeContainerCli(), specialists=specialists, env=env
+    )
+    assert [a.state for a in proxied.adapters] == [AdapterState.RUNNABLE] * 2
+
+
+async def test_running_as_root_makes_container_adapters_unavailable_but_keeps_native() -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+
+    [mapper] = await specialist_capabilities(
+        Config(), registry, FakeContainerCli(), specialists=specialists, uid=0
+    )
+
+    assert [(a.name, a.state, a.reason) for a in mapper.adapters] == [
+        ("dns", AdapterState.RUNNABLE, None),
+        (
+            "subfinder",
+            AdapterState.UNAVAILABLE,
+            "vante won't run the subfinder container as root (UID 0); run vante as your own user",
+        ),
+    ]
+
+
+DAEMON_DOWN = (
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+    "Is the docker daemon running?"
+)
+
+
+@pytest.mark.parametrize(
+    ("info", "reason"),
+    [
+        (
+            {"ServerErrors": [DAEMON_DOWN], "ServerVersion": ""},
+            f"docker's daemon doesn't answer: {DAEMON_DOWN}",
+        ),
+        ({"ServerVersion": ""}, "docker's daemon doesn't answer: docker info names no version"),
+    ],
+)
+async def test_daemon_errors_in_docker_info_make_container_adapters_unavailable(
+    info: dict[str, object], reason: str
+) -> None:
+    registry = fixture_registry()
+    specialists = bundled_specialists(registry)
+    # Older Docker CLIs report a dead daemon inside `info`'s JSON and still exit 0.
+    cli = FakeContainerCli(info=info, missing_images={SUBFINDER})
+
+    [mapper] = await specialist_capabilities(Config(), registry, cli, specialists=specialists)
+
+    assert [(a.name, a.state, a.reason) for a in mapper.adapters] == [
+        ("dns", AdapterState.RUNNABLE, None),
+        ("subfinder", AdapterState.UNAVAILABLE, reason),
+    ]
+
+
+async def test_container_cli_failing_partway_makes_the_rest_unavailable(tmp_path: Path) -> None:
+    registry = pinned_holehe_registry(tmp_path, required_keys="[]")
+    mixed = make_specialist(
+        "mixed", {EntityType.DOMAIN, EntityType.EMAIL}, ("dns", "subfinder", "holehe")
+    )
+
+    class FailingOnHolehe(FakeContainerCli):
+        @override
+        async def has_image(self, reference: str) -> bool:
+            if reference == HOLEHE:
+                raise RunnerError("docker stopped answering")
+            return await super().has_image(reference)
+
+    [cap] = await specialist_capabilities(
+        Config(), registry, FailingOnHolehe(), specialists={"mixed": mixed}
+    )
+
+    assert [(a.name, a.state, a.reason) for a in cap.adapters] == [
+        ("dns", AdapterState.RUNNABLE, None),
+        ("subfinder", AdapterState.RUNNABLE, None),
+        ("holehe", AdapterState.UNAVAILABLE, "docker stopped answering"),
+    ]
