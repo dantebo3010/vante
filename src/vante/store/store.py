@@ -2,28 +2,32 @@
 
 import asyncio
 import sqlite3
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-from vante.schema import Entity, EntityType, IdKind, VanteId
+from vante.schema import Entity, EntityType, IdKind, RelationType, VanteId
 from vante.store import _rows, _writes
 from vante.store._db import Worker
 from vante.store.artifacts import ArtifactDirectory
 from vante.store.models import (
     Claim,
     ClaimStatus,
+    Direction,
     Evidence,
+    EvidenceKind,
     EvidenceRecord,
+    GraphSnapshot,
     Investigation,
     Relation,
     Snapshot,
     StoredEntity,
     StoredRelation,
     StoreError,
+    Subgraph,
 )
 
 DATABASE_NAME = "vante.db"
@@ -240,6 +244,20 @@ class Store:
         """The evidence an entity (by ID) or a relation rests on, oldest first."""
         return await self._read(lambda conn: _rows.evidence_for(conn, item))
 
+    async def list_evidence(
+        self,
+        *,
+        investigation: str | None = None,
+        kind: EvidenceKind | None = None,
+        limit: int | None = None,
+    ) -> list[Evidence]:
+        """Stored evidence records, oldest first, optionally filtered by investigation or kind."""
+        return await self._read(
+            lambda conn: _rows.list_evidence(
+                conn, investigation=investigation, kind=kind, limit=limit
+            )
+        )
+
     async def find_entities(self, entity_type: EntityType, value: str) -> list[StoredEntity]:
         """The entities of a type with this value.
 
@@ -249,6 +267,31 @@ class Store:
         may have several entities.
         """
         return await self._read(lambda conn: _rows.find_entities(conn, entity_type, value))
+
+    async def list_entities(
+        self,
+        *,
+        entity_type: EntityType | None = None,
+        query: str | None = None,
+        investigation: str | None = None,
+        limit: int | None = None,
+    ) -> list[StoredEntity]:
+        """Current entities, oldest first, optionally filtered by type, substring or investigation.
+
+        `investigation` keeps entities resting on at least one piece of evidence
+        from that investigation, raising `UnknownIdError` if it doesn't exist.
+        `query` is a case-insensitive literal substring match against `value` and
+        `normalized_key`.
+        """
+        return await self._read(
+            lambda conn: _rows.list_entities(
+                conn,
+                entity_type=entity_type,
+                query=query,
+                investigation=investigation,
+                limit=limit,
+            )
+        )
 
     async def investigations(self) -> list[Investigation]:
         """Every investigation in the project, oldest first."""
@@ -266,6 +309,30 @@ class Store:
         row_number = _rows.number(entity, IdKind.ENTITY)
         return await self._read(lambda conn: _rows.relations_of(conn, row_number))
 
+    async def neighbors(
+        self,
+        entity: VanteId,
+        *,
+        depth: int = 1,
+        direction: Direction = Direction.BOTH,
+        relation_types: Collection[RelationType] | None = None,
+    ) -> Subgraph:
+        """The neighborhood reached by BFS from `entity` up to `depth` hops.
+
+        Follows any redirect left by a merge on `entity`. Returns only relations
+        traversed while expanding entities at distance `< depth`.
+        """
+        row_number = _rows.number(entity, IdKind.ENTITY)
+        return await self._read(
+            lambda conn: _rows.neighbors(
+                conn,
+                row_number,
+                depth=depth,
+                direction=direction,
+                relation_types=relation_types,
+            )
+        )
+
     async def get_claim(self, claim: VanteId) -> Claim:
         """The claim with this ID. Raises `UnknownIdError` if there is none."""
         row_number = _rows.number(claim, IdKind.CLAIM)
@@ -274,6 +341,14 @@ class Store:
     async def claims(self, status: ClaimStatus | None = None) -> list[Claim]:
         """The claims with this status, or all of them, oldest first."""
         return await self._read(lambda conn: _rows.claims(conn, status))
+
+    async def graph_snapshot(
+        self, *, relation_types: Collection[RelationType] | None = None
+    ) -> GraphSnapshot:
+        """Current entities and confirmed relations in one snapshot, without evidence or claims."""
+        return await self._read(
+            lambda conn: _rows.graph_snapshot(conn, relation_types=relation_types)
+        )
 
     async def snapshot(self) -> Snapshot:
         """Everything in the knowledge base, read in one consistent snapshot, for export."""
