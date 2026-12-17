@@ -141,6 +141,10 @@ class ContainerProcess(Protocol):
         ...
 
 
+class PullError(Exception):
+    """The container CLI couldn't pull an image."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class Completed:
     """A container CLI command that ran to its end: its exit status and output."""
@@ -151,8 +155,11 @@ class Completed:
 
 
 class ContainerCli(Protocol):
-    """The container CLI, as the container runner uses it: run, kill and image inspection,
-    and `call` for every other command (networks, the egress forwarder, cleanup)."""
+    """The container CLI, as vante uses it: run, kill, image inspection and pulls, and
+    `call` for every other command (networks, the egress forwarder, cleanup).
+
+    Only `vante tools pull` pulls; the container runner never does (ADR-0020).
+    """
 
     async def run(
         self, args: Sequence[str], *, stdin: bytes, env: Mapping[str, str] | None = None
@@ -175,6 +182,21 @@ class ContainerCli(Protocol):
         """Whether the image `reference` is present locally, without pulling it."""
         ...
 
+    async def image_size(self, reference: str) -> int | None:
+        """The size in bytes of the local image `reference`, or `None` if it isn't present."""
+        ...
+
+    async def pull(
+        self,
+        reference: str,
+        *,
+        platform: str | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        """Pull the image `reference` from its registry, for `platform` if one is given, and
+        report each line of the CLI's progress to `progress`. `PullError` if it fails."""
+        ...
+
 
 @dataclass(frozen=True, kw_only=True)
 class Limits:
@@ -188,12 +210,18 @@ def effective_limits(manifest: AdapterManifest, config: Config) -> Limits:
     """The manifest's resources and timeout, each overridden by `[adapters.<name>.limits]`."""
     if manifest.resources is None:
         raise ValueError(f"{manifest.name} isn't a container adapter")
-    settings = config.adapters.get(manifest.name)
+    defaults = Limits(resources=manifest.resources, timeout=manifest.timeout)
+    return override_limits(manifest.name, defaults, config)
+
+
+def override_limits(adapter: str, defaults: Limits, config: Config) -> Limits:
+    """`defaults`, each overridden by `[adapters.<adapter>.limits]` where config sets it."""
+    settings = config.adapters.get(adapter)
     if settings is None:
-        return Limits(resources=manifest.resources, timeout=manifest.timeout)
+        return defaults
     overrides = settings.limits.model_dump(exclude_none=True)
-    timeout = overrides.pop("timeout", manifest.timeout)
-    return Limits(resources=replace(manifest.resources, **overrides), timeout=timeout)
+    timeout = overrides.pop("timeout", defaults.timeout)
+    return Limits(resources=replace(defaults.resources, **overrides), timeout=timeout)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -904,6 +932,53 @@ class DockerCli:
             stderr=asyncio.subprocess.DEVNULL,
         )
         return await process.wait() == 0
+
+    async def image_size(self, reference: str) -> int | None:
+        inspected = await self.call(["image", "inspect", "--format", "{{.Size}}", reference])
+        if inspected.exit_status != 0:
+            return None
+        try:
+            return int(inspected.stdout.strip())
+        except ValueError:
+            return None
+
+    async def pull(
+        self,
+        reference: str,
+        *,
+        platform: str | None = None,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        process = await self._start(
+            "pull",
+            *(["--platform", platform] if platform is not None else []),
+            reference,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if process.stdout is None or process.stderr is None:
+            raise ValueError("the container CLI must be started with stdout and stderr piped")
+
+        async def report(stdout: asyncio.StreamReader) -> None:
+            while line := await stdout.readline():
+                if progress is not None and (text := line.decode(errors="replace").rstrip()):
+                    progress(text)
+
+        try:
+            _, stderr = await asyncio.gather(report(process.stdout), process.stderr.read())
+            exit_status = await process.wait()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise
+        if exit_status != 0:
+            tail = stderr.decode(errors="replace").splitlines()[-STDERR_TAIL_LINES:]
+            message = f"pulling {reference} failed with status {exit_status}"
+            if tail:
+                message += ":\n" + "\n".join(f"  {line}" for line in tail)
+            raise PullError(message)
 
     async def _start(
         self, *args: str, env: Mapping[str, str] | None = None, **streams: int
