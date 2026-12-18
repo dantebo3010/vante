@@ -6,21 +6,33 @@ key's config path as the account: ``providers.<provider>.api_key`` for a provide
 ``keys.<name>`` for an adapter key, one an adapter's manifest lists in `required_keys`.
 Project and investigation configs can't hold one.
 
-Nothing here imports LangChain, so `vante doctor`, `vante setup` and `vante init` can say
-where a key comes from without loading it (ADR-0005).
+Every key resolved here is registered with the process redactor, so it is never stored or
+logged unredacted (ADR-0014). Nothing here imports LangChain, so `vante doctor`, `vante setup`
+and `vante init` can say where a key comes from without loading it (ADR-0005).
 """
 
-from collections.abc import Mapping
+import contextlib
+from collections.abc import Callable, Iterator, Mapping
 from enum import Enum
 
 import keyring
 import keyring.errors
 from keyring.backends.chainer import ChainerBackend
 
-from vante.config import Config, ModelRole, parse_model_id, setting_source
-
-KEYRING_SERVICE = "vante"
-"""The OS keychain service name vante stores provider and adapter keys under."""
+from vante.adapters import registry as adapter_registry
+from vante.adapters.registry import ContainerAdapter, Registry
+from vante.config import (
+    KEYRING_SERVICE,
+    KNOWN_PROVIDERS,
+    Config,
+    ConfigError,
+    ModelRole,
+    load_config,
+    parse_model_id,
+    setting_source,
+    unvalidated_secrets,
+)
+from vante.redaction import configure_redactor, register_secret
 
 PROVIDER_NAMES = {"anthropic": "Anthropic"}
 """Each LLM provider's name as the analyst reads it."""
@@ -61,12 +73,12 @@ def keyring_account(name: str) -> str:
 def adapter_key(name: str, config: Config) -> str | None:
     """The adapter key `name` from config or the OS keychain, or `None` if neither has it.
 
-    An unavailable keychain counts as not having it.
+    An unavailable keychain counts as not having it. Any resolved key is registered with
+    the process redactor so it is never stored or logged unredacted (ADR-0014).
     """
     configured = config.keys.get(name)
-    if configured is not None:
-        return configured.get_secret_value()
-    return _from_keychain(keyring_account(name))
+    value = configured.get_secret_value() if configured is not None else None
+    return _registered(keyring_account(name), value)
 
 
 def provider_account(provider: str) -> str:
@@ -108,12 +120,10 @@ def provider_key(provider: str, config: Config) -> str | None:
 
     `load_config` already merges ``VANTE_PROVIDERS__<PROVIDER>__API_KEY`` over the global
     config's ``[providers.<provider>] api_key`` into `config`. When neither sets it, this
-    checks the OS keychain and treats an unavailable keychain as unset.
+    checks the OS keychain and treats an unavailable keychain as unset. Any resolved key is
+    registered with the process redactor (ADR-0014).
     """
-    configured = _configured_provider_key(provider, config)
-    if configured is not None:
-        return configured
-    return _from_keychain(provider_account(provider))
+    return _registered(provider_account(provider), _configured_provider_key(provider, config))
 
 
 def provider_key_source(
@@ -135,6 +145,61 @@ def provider_key_source(
 def providers_without_key(config: Config) -> list[str]:
     """The providers of the models `config` selects that no secret source has a key for."""
     return [p for p in configured_providers(config) if provider_key(p, config) is None]
+
+
+def register_process_secrets(
+    env: Mapping[str, str] | None = None,
+    *,
+    registry: Callable[[], Registry] | None = None,
+) -> None:
+    """Build the process redactor at CLI start: the global config's secrets, provider keys and
+    the adapter keys of every adapter `registry` returns (the bundled adapters when `None`).
+
+    Every key is resolved now, the keychain included, because any command may echo one: an
+    investigation's purpose or a claim note can quote a key no adapter run has resolved yet.
+
+    Global settings that fail validation are no reason to stop here: a command that needs them
+    says what is wrong when it loads them, and one that doesn't still runs. This registers what
+    it can instead: the secret-typed values and URL passwords of the global config and
+    ``VANTE_*`` as written, and the keychain's keys. A global config that isn't valid TOML has
+    no values to register.
+    """
+    key_names = sorted(set(_required_keys(registry)))
+    try:
+        config = load_config(env=env)
+    except ConfigError:
+        config = None
+        for path, value in unvalidated_secrets(env):
+            register_secret(path, value)
+    else:
+        configure_redactor(config)
+    # A broken keychain reports its error where the command actually reads it.
+    for provider in KNOWN_PROVIDERS:
+        with contextlib.suppress(Exception):
+            if config is None:
+                _registered(provider_account(provider), None)
+            else:
+                provider_key(provider, config)
+    for name in key_names:
+        with contextlib.suppress(Exception):
+            if config is None:
+                _registered(keyring_account(name), None)
+            else:
+                adapter_key(name, config)
+
+
+def _required_keys(registry: Callable[[], Registry] | None) -> Iterator[str]:
+    """The adapter keys `registry`'s adapters list in `required_keys`; a registry that fails to
+    load lists none here and reports its error where it is used."""
+    try:
+        adapters = (registry or adapter_registry.bundled_registry)()
+    except Exception:  # any load failure is reported by the command that uses the registry
+        return
+    for adapter in adapters:
+        if isinstance(adapter, ContainerAdapter):
+            yield from adapter.manifest_file.required_keys
+        else:
+            yield from adapter.manifest.required_keys
 
 
 def keychain_usable() -> bool:
@@ -185,6 +250,14 @@ def _configured_provider_key(provider: str, config: Config) -> str | None:
         secret = config.providers.anthropic.api_key
         return None if secret is None else secret.get_secret_value()
     return None
+
+
+def _registered(account: str, configured: str | None) -> str | None:
+    """`configured`, else the keychain's key under `account`, registered with the redactor."""
+    value = configured if configured is not None else _from_keychain(account)
+    if value is not None:
+        register_secret(account, value)
+    return value
 
 
 def _from_keychain(account: str) -> str | None:

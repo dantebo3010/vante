@@ -66,7 +66,9 @@ from vante.ingest import (
     RunnerArtifact,
     ingest,
 )
+from vante.keys import adapter_key
 from vante.project import INVESTIGATIONS_DIR
+from vante.redaction import redacting_errors, sync_redactor
 from vante.schema import ContractRecord, VanteId
 from vante.store import Lead, Store, StoredEntity, Transaction, UnknownIdError
 
@@ -114,6 +116,33 @@ async def run_adapter(
     run outside any lead such as ``vante dev run``; `None` proposes nothing, as for a run
     inside a lead, whose proposals come when the lead finishes (ADR-0023).
     """
+    # Its errors reach the analyst and agents: none may show a secret (ADR-0014).
+    with redacting_errors():
+        return await _run_adapter(
+            project,
+            adapter,
+            entity,
+            investigation,
+            transport=transport,
+            network=network,
+            registry=registry,
+            containers=containers,
+            blackboard=blackboard,
+        )
+
+
+async def _run_adapter(
+    project: Path,
+    adapter: str,
+    entity: VanteId,
+    investigation: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None,
+    network: httpcore.AsyncNetworkBackend | None,
+    registry: Registry | None,
+    containers: ContainerCli | None,
+    blackboard: Blackboard | None,
+) -> AdapterRunResult:
     install_log_scrubbing()
     registry = bundled_registry() if registry is None else registry
     manifest, native = _runnable_adapter(registry, adapter)
@@ -134,6 +163,9 @@ async def run_adapter(
         config = load_config(
             project_dir=project, investigation_dir=project / INVESTIGATIONS_DIR / investigation
         )
+        sync_redactor(config)
+        for name in manifest.required_keys:
+            adapter_key(name, config)  # registers a keychain-only key before the run can echo it
         egress = resolve_egress(config, manifest.name)
         inputs = (InputEntity(id=target.id, type=target.type, value=target.value),)
         proposals: list[Lead] = []

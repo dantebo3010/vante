@@ -9,11 +9,12 @@ the machine ready.
 
 import asyncio
 import sys
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
+from contextlib import contextmanager
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn, override
 
 import httpcore
 import httpx
@@ -21,6 +22,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
+from typer.core import TyperGroup
 
 from vante import __version__
 from vante.adapters.base import AdapterRunError
@@ -28,7 +30,14 @@ from vante.adapters.images import ImagesLockError
 from vante.adapters.manifest import ManifestError
 from vante.adapters.registry import Registry, UnknownAdapterError, bundled_registry
 from vante.blackboard import Blackboard
-from vante.config import Config, ConfigError, global_config_path, load_config, setting_source
+from vante.config import (
+    Config,
+    ConfigError,
+    check_project_config,
+    global_config_path,
+    load_config,
+    setting_source,
+)
 from vante.container_runner import ContainerCli, DockerCli, PullError
 from vante.doctor import Check, Status, diagnose
 from vante.export import export_graphml, export_json
@@ -42,7 +51,12 @@ from vante.inspect import (
     render_graph,
     render_investigations,
 )
-from vante.keys import PROVIDER_NAMES, provider_key_advice, providers_without_key
+from vante.keys import (
+    PROVIDER_NAMES,
+    provider_key_advice,
+    providers_without_key,
+    register_process_secrets,
+)
 from vante.project import (
     CONFIG_NAME,
     INVESTIGATIONS_DIR,
@@ -54,6 +68,7 @@ from vante.project import (
     investigation_containing,
     new_investigation,
 )
+from vante.redaction import process_redactor, redact_exception, redacting_errors
 from vante.runner import RunnerError, run_adapter
 from vante.schema import EntityType, IdKind, RelationType, VanteId
 from vante.setup import run_setup
@@ -79,7 +94,50 @@ from vante.tools import (
     tool_info,
 )
 
-app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+@contextmanager
+def _redacted_usage_errors(ctx: typer.Context) -> Generator[None]:
+    """Redact the arguments a usage error quotes before Typer shows it (ADR-0014)."""
+    try:
+        yield
+    except typer.TyperException as error:  # Click's usage errors, which Typer shows itself
+        # Root parsing and command lookup can fail before the app callback runs.
+        if ctx.invoked_subcommand is None:
+            register_process_secrets(registry=adapter_registry)
+        redact_exception(error)
+        raise
+
+
+class _RedactingGroup(TyperGroup):
+    """The root group: redacts usage errors and every error that escapes a command.
+
+    Its methods take Click's base context, which Typer gives no public name, hence `Any`.
+    """
+
+    @override
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        # The one place an unexpected error is redacted before Typer prints its traceback.
+        with redacting_errors():
+            return super().main(*args, **kwargs)
+
+    @override
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        with _redacted_usage_errors(ctx):
+            return super().parse_args(ctx, args)
+
+    @override
+    def invoke(self, ctx: Any) -> Any:
+        with _redacted_usage_errors(ctx):
+            return super().invoke(ctx)
+
+
+app = typer.Typer(
+    cls=_RedactingGroup,
+    no_args_is_help=True,
+    add_completion=False,
+    # A traceback's locals can hold a secret that no message shows (ADR-0014).
+    pretty_exceptions_show_locals=False,
+)
 inv = typer.Typer(no_args_is_help=True, help="Create and manage investigations.")
 app.add_typer(inv, name="inv")
 ls = typer.Typer(help="Inspect entities, investigations, claims and evidence.")
@@ -96,9 +154,14 @@ def _print_version(value: bool) -> None:
         raise typer.Exit
 
 
+def _echo(text: str, *, err: bool = False) -> None:
+    """Show `text` with every secret the process knows redacted (ADR-0014)."""
+    typer.echo(process_redactor().redact_text(text), err=err)
+
+
 def _error(message: str) -> None:
     """Print `message` as an ``error:`` line on stderr; every one goes through here."""
-    typer.echo(f"error: {message}", err=True)
+    _echo(f"error: {message}", err=True)
 
 
 def _fail(message: str) -> NoReturn:
@@ -120,6 +183,7 @@ def main(
 ) -> None:
     """Agent harness for OSINT investigations."""
     apply_process_tracing()
+    register_process_secrets(registry=adapter_registry)
 
 
 @app.command()
@@ -210,6 +274,7 @@ def inv_new(
     """Create an investigation in the current project, with its seeds and optional purpose."""
     try:
         project = find_project(Path.cwd())
+        check_project_config(project)
         # New seeds propose leads (ADR-0027). The new investigation's own config is all
         # commented out, so the project's config is the one that applies.
         created = asyncio.run(
@@ -597,11 +662,11 @@ def tools_pull(
                     image,
                     platform=config.container.platform,
                     pulling=partial(typer.echo, f"{name}: pulling {image.by_digest}"),
-                    progress=lambda line: typer.echo(f"  {line}"),
+                    progress=lambda line: _echo(f"  {line}"),
                 )
             )
         except PullError as error:
-            typer.echo(f"error: {name}: {error}", err=True)
+            _echo(f"error: {name}: {error}", err=True)
             failed = True
             continue
         except RunnerError as error:
@@ -613,7 +678,7 @@ def tools_pull(
     for name in plan.unpinned:
         message = f"{name}: images.lock pins no image for it yet, so there is nothing to pull"
         if names:
-            typer.echo(f"error: {message}", err=True)
+            _echo(f"error: {message}", err=True)
             failed = True
         else:
             typer.echo(message)
@@ -771,7 +836,11 @@ def _print_checks(console: Console, title: str | None, checks: Sequence[Check]) 
     table.add_column()
     for check in checks:
         mark, style = _MARKS[check.status]
-        table.add_row(Text(f"  {mark}", style=style), Text(check.name), Text(check.detail))
+        table.add_row(
+            Text(f"  {mark}", style=style),
+            Text(check.name),
+            Text(process_redactor().redact_text(check.detail)),
+        )
     console.print(table)
 
 
@@ -786,7 +855,7 @@ class _TerminalPrompter:
         _print_checks(self._console, title, checks)
 
     def say(self, line: str) -> None:
-        typer.echo(line)
+        _echo(line)
 
     def confirm(self, question: str) -> bool:
         if self._yes:

@@ -219,6 +219,25 @@ def test_a_failed_pull_says_so_and_exits_1(
     assert "Setup isn't finished; see what failed above." in shown
 
 
+def test_pull_progress_and_errors_are_shown_redacted(
+    containers: FakeContainerCli, provider: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "fixture-pull-secret-11"  # noqa: S105 -- a fake key
+    monkeypatch.setenv("VANTE_KEYS__DEMO", secret)
+    containers.pull_output = [f"auth to registry as {secret}"]
+    containers.pull_errors = {SUBFINDER: f"denied for {secret}"}
+
+    result = runner.invoke(app, ["setup", "--no-verify"], input=f"y\n{KEY}\n")
+
+    assert result.exit_code == 1, result.output
+    assert secret not in result.output
+    shown = lines(result.output)
+    assert "auth to registry as [REDACTED:keys.demo]" in shown
+    assert "✗ images couldn't pull subfinder: denied for [REDACTED:keys.demo]; run " in (
+        result.output
+    )
+
+
 def test_without_a_usable_runtime_setup_gives_doctors_advice_and_exits_1(
     containers: FakeContainerCli, provider: FakeProvider
 ) -> None:
@@ -352,6 +371,17 @@ def test_no_verify_stores_the_key_without_asking_the_provider(
     ) in lines(result.output)
     assert provider.requests == []
     assert keyring.get_password("vante", ACCOUNT) == KEY
+
+
+def test_the_entered_key_is_redacted_from_the_rest_of_the_run(
+    containers: FakeContainerCli, provider: FakeProvider
+) -> None:
+    from vante.redaction import process_redactor
+
+    result = runner.invoke(app, ["setup", "--minimal", "--no-verify"], input=f"{KEY}\n")
+
+    assert result.exit_code == 0, result.output
+    assert process_redactor().redact_text(f"echo {KEY}") == f"echo [REDACTED:{ACCOUNT}]"
 
 
 def test_without_a_keychain_setup_explains_the_variable_and_writes_the_key_nowhere(

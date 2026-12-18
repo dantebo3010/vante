@@ -250,14 +250,14 @@ async def new_investigation(
         try:
             async with store.write() as tx:
                 try:
-                    await tx.add_investigation(name, purpose=purpose)
+                    investigation = await tx.add_investigation(name, purpose=purpose)
                 except StoreError as error:
                     raise ProjectError(str(error)) from None
                 await tx.append_audit(
                     name,
                     actor=Actor.ANALYST,
                     action="investigation_created",
-                    details={"purpose": purpose},
+                    details={"purpose": investigation.purpose},
                 )
                 for text, entity in entities:
                     evidence = await tx.record_evidence(
@@ -287,7 +287,9 @@ async def new_investigation(
             if created:
                 shutil.rmtree(path, ignore_errors=True)
             raise
-        return NewInvestigation(path, await store.seeds(name), purpose=purpose, proposals=proposals)
+        return NewInvestigation(
+            path, await store.seeds(name), purpose=investigation.purpose, proposals=proposals
+        )
 
 
 def check_investigation_name(name: str) -> None:
