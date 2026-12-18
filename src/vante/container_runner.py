@@ -164,6 +164,13 @@ class Completed:
     stdout: str
     stderr: str
 
+    @property
+    def reason(self) -> str:
+        """What the command said last: its last line on stderr, or its exit status if stderr is
+        empty. Used to say why a command failed or gave no useful answer."""
+        lines = self.stderr.strip().splitlines()
+        return lines[-1].strip() if lines else f"exit status {self.exit_status}"
+
 
 class ContainerCli(Protocol):
     """The container CLI, as vante uses it: run, kill, image inspection and pulls, and
@@ -261,6 +268,50 @@ def refuse_root(adapter: str, uid: int | None = None) -> None:
         raise RunnerError(
             f"vante won't run the {adapter} container as root (UID 0); run vante as your own user"
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DaemonAnswer:
+    """What the container daemon said about itself, through `info`."""
+
+    down: str | None = None
+    """Why the daemon doesn't answer: the CLI's last error line, or vante's reading of
+    `info`; `None` when it answers."""
+    podman: bool = False
+    info: Mapping[str, Any] = field(default_factory=dict)
+    """`info`'s JSON; empty when the daemon doesn't answer."""
+
+    def __post_init__(self) -> None:
+        if self.down is not None and (self.podman or self.info):
+            raise ValueError("a daemon that doesn't answer has no info and isn't Podman")
+
+
+async def ask_daemon(cli: ContainerCli, binary: str) -> DaemonAnswer:
+    """Ask the container daemon behind `binary` about itself: whether it answers, and whether
+    it is Podman. `RunnerError` if the CLI can't be started at all.
+
+    Exiting 0 isn't enough: Docker CLIs before 28.1 exit 0 when they can't reach the daemon,
+    and every CLI exits 0 with `ServerErrors` when the daemon answers `info` with an error.
+    """
+    info = await cli.call(["info", "--format", "{{json .}}"])
+    name = Path(binary).name
+    if info.exit_status != 0:
+        return DaemonAnswer(down=info.reason)
+    try:
+        daemon = json.loads(info.stdout)
+    except ValueError:
+        daemon = None
+    if not isinstance(daemon, dict):
+        return DaemonAnswer(down=f"`{name} info` printed no JSON object")
+    # Podman answers `info` with a `host` object, even behind a binary called `docker`.
+    if name == "podman" or isinstance(daemon.get("host"), dict):
+        return DaemonAnswer(podman=True, info=daemon)
+    if errors := daemon.get("ServerErrors"):
+        error = str(errors[-1] if isinstance(errors, list) else errors).strip()
+        return DaemonAnswer(down=error or f"`{name} info` reports server errors")
+    if not daemon.get("ServerVersion"):
+        return DaemonAnswer(down=f"`{name} info` names no version")
+    return DaemonAnswer(info=daemon)
 
 
 @contextlib.asynccontextmanager
@@ -729,10 +780,10 @@ async def _must(
 
 
 def _unreachable(egress: Egress, probe: Completed, *, native: bool) -> str:
-    reason = probe.stderr.strip().splitlines()[-1:] or [f"exit status {probe.exit_status}"]
+    reason = probe.reason
     message = (
         f"the egress profile {egress.profile} can't reach its proxy {shown_proxy(egress)} "
-        f"from the egress forwarder ({egress.redact(reason[0])}); the run is refused rather "
+        f"from the egress forwarder ({egress.redact(reason)}); the run is refused rather "
         "than sent direct"
     )
     if native:
@@ -897,8 +948,7 @@ async def remove_stale(cli: ContainerCli) -> list[Leftover]:
             ]
         )
         if listed.exit_status != 0:
-            error = listed.stderr.strip().splitlines()[-1:] or [f"exit {listed.exit_status}"]
-            raise RunnerError(f"vante couldn't list the leftover {kind}s: {error[0]}")
+            raise RunnerError(f"vante couldn't list the leftover {kind}s: {listed.reason}")
         listings.append((kind, removal, _leases(listed.stdout)))
     found = []
     for kind, removal, leases in listings:

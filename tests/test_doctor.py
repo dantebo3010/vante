@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 from conftest import MemoryKeyring
-from fake_containers import DOCKER_INFO, FakeContainerCli
+from fake_containers import DAEMON_DOWN, DOCKER_INFO, FakeContainerCli
 from fake_proxy import FakeProxy
 from keyring.backend import KeyringBackend
 
@@ -185,6 +185,48 @@ async def test_a_daemon_that_doesnt_answer_is_named_with_the_clis_error(
         "unix:///var/run/docker.sock; check if the path is correct and if the daemon is running"
     )
     assert check(report.adapters, "subfinder").status is Status.FAILED
+
+
+@pytest.mark.parametrize(
+    ("info", "reason"),
+    [
+        ({"ServerErrors": [DAEMON_DOWN], "ServerVersion": ""}, DAEMON_DOWN),
+        ({"ServerVersion": ""}, "`docker info` names no version"),
+        ({}, "`docker info` names no version"),
+        ({"ServerErrors": [" "]}, "`docker info` reports server errors"),
+    ],
+    ids=["server-errors", "empty-server-version", "empty-json", "blank-server-error"],
+)
+async def test_a_docker_info_that_exits_0_without_a_daemon_is_a_daemon_that_doesnt_answer(
+    info: dict[str, object], reason: str, pinned: Registry, project: Path
+) -> None:
+    # Docker CLIs before 28.1 report a dead daemon inside `info`'s JSON and exit 0.
+    containers = FakeContainerCli(info=info)
+
+    report = await diagnose(pinned, containers, Config(), project=project, env={})
+
+    docker = check(report.runtime, "docker")
+    assert docker.status is Status.FAILED
+    assert docker.detail == f"found, but its daemon doesn't answer: {reason}"
+    assert check(report.adapters, "subfinder").status is Status.FAILED
+    assert not report.ok
+
+
+async def test_a_docker_info_that_isnt_json_is_a_daemon_that_doesnt_answer(
+    pinned: Registry, project: Path
+) -> None:
+    containers = FakeContainerCli(
+        results={"info": Completed(exit_status=0, stdout="not json", stderr="")}
+    )
+
+    report = await diagnose(pinned, containers, Config(), project=project, env={})
+
+    docker = check(report.runtime, "docker")
+    assert docker.status is Status.FAILED
+    assert (
+        docker.detail
+        == "found, but its daemon doesn't answer: `docker info` printed no JSON object"
+    )
 
 
 async def test_a_remote_docker_context_is_unsupported_and_shown_without_credentials(
