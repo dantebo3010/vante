@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fake_containers import DAEMON_DOWN, FakeContainerCli, jsonl
 from fake_llm import ScriptedCall, ScriptedChatModel, ScriptedTurn
+from fake_terminal import PanelOutput
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from prompt_toolkit.input import create_pipe_input
@@ -146,6 +147,7 @@ async def test_session_start_shows_purpose_brief_specialists_lead_counts_and_wri
     console, buf = capture_console()
 
     with create_pipe_input() as pipe:
+        output = PanelOutput()
         pipe.send_text("Which domains are known?\n/quit\n")
         await run_session(
             project,
@@ -154,10 +156,13 @@ async def test_session_start_shows_purpose_brief_specialists_lead_counts_and_wri
             containers=FakeContainerCli(stdout=FOUND_WWW),
             transport=dns_transport(),
             prompt_input=pipe,
-            prompt_output=DummyOutput(),
+            prompt_output=output,
             console=console,
         )
 
+    assert "claude-sonnet-5-5 · acme · auto: off · 0 tokens" in output.text
+    assert "0 running · 0 queued · 1 proposed lead · ? for shortcuts" in output.text
+    assert "30 tokens" in output.text
     out = buf.getvalue()
     assert "acme" in out
     assert "Check external attack surface" in out
@@ -165,6 +170,7 @@ async def test_session_start_shows_purpose_brief_specialists_lead_counts_and_wri
     assert "infra-mapper" in out
     assert "1 proposed" in out
     assert "Found one domain." in out.splitlines()
+    assert "› Which domains are known?" in out.splitlines()
     assert model.calls[-1].messages[-1].type == "tool"
     assert "e1" in model.calls[-1].messages[-1].content
 
@@ -702,8 +708,9 @@ async def test_status_help_unknown_suggestions_and_future_milestone_commands(
         )
 
 
+@pytest.mark.parametrize("confirm", ["y\n", "\x04"], ids=["yes", "ctrl-d"])
 async def test_quit_and_ctrl_d_with_running_job_ask_first_and_cancel_on_confirm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirm: str
 ) -> None:
     """AC #2: /quit (or Ctrl-D) with running job asks, cancels on confirm, lead -> approved."""
     project = await setup_project(tmp_path)
@@ -731,6 +738,7 @@ async def test_quit_and_ctrl_d_with_running_job_ask_first_and_cancel_on_confirm(
     console, buf = capture_console()
 
     with create_pipe_input() as pipe:
+        output = PanelOutput()
         session_task = asyncio.create_task(
             run_session(
                 project,
@@ -739,19 +747,22 @@ async def test_quit_and_ctrl_d_with_running_job_ask_first_and_cancel_on_confirm(
                 containers=containers,
                 transport=dns_transport(),
                 prompt_input=pipe,
-                prompt_output=DummyOutput(),
+                prompt_output=output,
                 console=console,
             )
         )
         pipe.send_text("/approve l1\n")
         await asyncio.wait_for(container_started.wait(), timeout=5.0)
+        pipe.send_text("/jobs\n")
         # /quit with running job -> say 'n' -> still running; then Ctrl-C cancels input only;
-        # then Ctrl-D -> say 'y' -> cancels running job and exits!
-        pipe.send_text("/quit\nn\n/jobs\npartial input\x03\x04y\n")
+        # then Ctrl-D -> 'y' or Ctrl-D again -> cancels running job and exits!
+        pipe.send_text(f"/quit\nn\n/jobs\npartial input\x03\x04{confirm}")
         await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
-    assert "Cancel" in out or "cancel" in out
+    assert "1 running · 0 queued" in output.text
+    assert "15 tokens" in output.text
+    assert "Cancel running jobs and quit? [y/N]" in output.text
     assert "running" in out
     assert len(containers.kills) >= 1
 
@@ -1870,6 +1881,94 @@ async def test_pull_question_waits_for_streamed_chat_to_finish(
     assert len(at_question) == 1
     assert "First second." in at_question[0].splitlines()
     assert not cli.pulls
+
+
+async def test_question_mark_on_empty_input_shows_shortcuts_until_the_next_key(
+    tmp_path: Path,
+) -> None:
+    project = await setup_project(tmp_path)
+    output = PanelOutput()
+    messages: list[str] = []
+
+    async def record(session: Any, text: str) -> None:
+        messages.append(text)
+
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                prompt_input=pipe,
+                prompt_output=output,
+                console=capture_console()[0],
+                on_chat=record,
+            )
+        )
+        try:
+            async with asyncio.timeout(4):
+                mark = await output.drawn("? for shortcuts")
+                pipe.send_text("?")
+                mark = await output.drawn("ctrl+d to quit", after=mark)
+                pipe.send_text("\x1b")
+                mark = await output.drawn("? for shortcuts", after=mark)
+                pipe.send_text("?")
+                mark = await output.drawn("ctrl+d to quit", after=mark)
+                pipe.send_text("?")
+                mark = await output.drawn("? for shortcuts", after=mark)
+                pipe.send_text("?")
+                mark = await output.drawn("ctrl+d to quit", after=mark)
+                pipe.send_text("w")
+                await output.drawn("? for shortcuts", after=mark)
+        finally:
+            pipe.send_text("hy?\n/quit\n")
+            await asyncio.wait_for(task, 5)
+    assert messages == ["why?"]
+
+
+async def test_footer_counts_a_finished_job_as_neither_running_nor_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+
+    class GatedModel(ScriptedChatModel):
+        @override
+        async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
+            await gate.wait()
+            return await super()._agenerate(*args, **kwargs)
+
+    project = await setup_project(tmp_path)
+    fake = GatedModel(
+        script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Nothing new."}),))]
+    )
+    install_model(monkeypatch, lambda *_: fake)
+    finished = asyncio.Event()
+    output = PanelOutput()
+
+    with create_pipe_input() as pipe:
+        session_task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                prompt_input=pipe,
+                prompt_output=output,
+                console=capture_console()[0],
+                on_lead_finished=lambda _s, _f: _set_event(finished),
+            )
+        )
+        pipe.send_text("/approve l1\n")
+        await asyncio.wait_for(output.showing("1 running · 0 queued"), timeout=5.0)
+        gate.set()
+        await asyncio.wait_for(finished.wait(), timeout=5.0)
+        await asyncio.sleep(1.0)  # Two job-watcher ticks.
+        screen = output.screen()
+        pipe.send_text("/quit\n")
+        await asyncio.wait_for(session_task, timeout=5.0)
+
+    assert "0 running · 0 queued · 0 proposed leads" in screen
 
 
 async def test_jobs_detail_of_an_undispatched_lead_help_and_invalid_ids(tmp_path: Path) -> None:
