@@ -10,7 +10,9 @@ clean seams so later work (#52) plugs lead-agent chat and report turns in withou
 the session loop.
 """
 
+import asyncio
 import difflib
+import select
 import shlex
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -22,17 +24,19 @@ from typing import override
 import httpcore
 import httpcore2
 import httpx
-from prompt_toolkit import PromptSession
+from prompt_toolkit import Application, PromptSession
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.input import Input
+from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.output import Output
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console, RenderableType
 from rich.table import Table
 from rich.text import Text
 
+from vante.adapters.images import download_size
 from vante.adapters.registry import Registry, bundled_registry
 from vante.agents import LeadDispatcher, finish_shielded, open_checkpointer
 from vante.blackboard import FinishedLead
@@ -65,6 +69,7 @@ from vante.store import (
     StoredEntity,
     UnknownIdError,
 )
+from vante.tools import format_size
 
 HISTORY_NAME = ".history"
 """Per-investigation REPL history filename under `<project>/investigations/<name>/`."""
@@ -291,6 +296,10 @@ def _redact(text: str) -> str:
     return process_redactor().redact_text(text)
 
 
+class _PausePrompt(Exception):
+    """Yield the terminal to a pull question without submitting the current line."""
+
+
 class Session:
     """An open investigation session driving a `LeadDispatcher` and a REPL command loop."""
 
@@ -320,6 +329,7 @@ class Session:
         self.capabilities = capabilities
         self.policy: AutoApprovePolicy = config.auto_approve
         self.console = console
+        self._terminal = asyncio.Lock()
         self._prompt_session = prompt_session
         self._confirm_session = confirm_session if confirm_session is not None else prompt_session
         self._completer = completer
@@ -664,6 +674,7 @@ class Session:
             self.echo("Usage: /run <specialist> <entity-id…>", style="red")
             return True
         specialist_name = args[0]
+        self.capabilities = await self.dispatcher.current_capabilities(self.investigation)
         caps_by_name = {c.specialist.name: c for c in self.capabilities}
         caps = caps_by_name.get(specialist_name)
         if caps is None:
@@ -932,6 +943,35 @@ class Session:
             return True
         return not await self._confirm_quit()
 
+    async def confirm_pull(self, name: str, size: int | None) -> bool:
+        detail = "size unknown" if size is None else f"≈{format_size(size)}"
+        app = self._prompt_session.app
+        if app.is_running and not app.is_done:
+            app.exit(exception=_PausePrompt())
+        async with self._terminal:
+            # prompt_toolkit processes typeahead before rendering the question.
+            confirmation = self._confirm_session.app
+            clear_typeahead(confirmation.input)
+
+            def discard_pending_keys(rendered: Application[str]) -> None:
+                # Also discard input that arrived while the question was being drawn.
+                rendered.after_render -= discard_pending_keys
+                terminal = rendered.input
+                while not terminal.closed and select.select([terminal], [], [], 0)[0]:
+                    terminal.read_keys()
+                terminal.flush_keys()
+
+            confirmation.after_render += discard_pending_keys
+            try:
+                answer = await self._confirm_session.prompt_async(
+                    f"{name}'s image isn't pulled ({detail}). Pull it now? [Y/n] "
+                )
+            except (KeyboardInterrupt, EOFError):
+                return False
+            finally:
+                confirmation.after_render -= discard_pending_keys
+            return answer.strip().lower() in ("", "y", "yes")
+
     async def _confirm_quit(self) -> bool:
         """Ask before cancelling running jobs on exit. Returns `True` when exit is confirmed."""
         active = self.dispatcher.active_leads()
@@ -944,9 +984,10 @@ class Session:
             style="yellow",
         )
         try:
-            answer = await self._confirm_session.prompt_async(
-                "Cancel running jobs and quit? [y/N] "
-            )
+            async with self._terminal:
+                answer = await self._confirm_session.prompt_async(
+                    "Cancel running jobs and quit? [y/N] "
+                )
         except KeyboardInterrupt:
             self.echo("Staying in session.")
             return False
@@ -984,6 +1025,7 @@ class Session:
     async def run(self) -> None:
         """Run the interactive prompt loop until `/quit` or EOF."""
         prompt = f"vante:{self.investigation}> "
+        draft = Document()
         try:
             while True:
                 try:
@@ -991,7 +1033,12 @@ class Session:
                 except Exception as error:
                     self.echo(f"error: {error}", style="red")
                 try:
-                    line = await self._prompt_session.prompt_async(prompt)
+                    async with self._terminal:
+                        default, draft = draft, Document()
+                        line = await self._prompt_session.prompt_async(prompt, default=default)
+                except _PausePrompt:
+                    draft = self._prompt_session.default_buffer.document
+                    continue
                 except KeyboardInterrupt:
                     continue
                 except EOFError:
@@ -1119,7 +1166,15 @@ async def run_session(
                 if session_ref:
                     session_ref[0].handle_lead_error(lead_id, error)
 
+            async def confirm_pull(name: str) -> bool:
+                return await session_ref[0].confirm_pull(name, download_size(reg.images[name]))
+
+            def update_capabilities(current: tuple[SpecialistCapabilities, ...]) -> None:
+                session_ref[0].capabilities = current
+
             dispatcher = LeadDispatcher(
+                on_capabilities=update_capabilities,
+                confirm_pull=confirm_pull,
                 project=project,
                 store=store,
                 checkpointer=checkpointer,

@@ -40,7 +40,7 @@ from vante.schema import (
     VanteId,
 )
 from vante.session import run_session
-from vante.specialists import specialist_capabilities
+from vante.specialists import Specialist, specialist_capabilities
 from vante.store import Actor, LeadState, Store
 
 E1 = VanteId.parse("e1")
@@ -1245,3 +1245,212 @@ def test_parse_lead_ids_rejects_mixed_kinds_reversed_and_oversized_ranges() -> N
         parse_lead_ids(["l7-l3"])
     with pytest.raises(ValueError, match="too large"):
         parse_lead_ids(["l1-l20000"])
+
+
+class PullAnswer(DummyOutput):
+    """Send one answer on the event loop after the question has been rendered."""
+
+    def __init__(self, send: Callable[[str], None], answer: str, *, stray_enter: bool = False):
+        self.send = send
+        self.answer = answer
+        self.stray_enter = stray_enter
+        self.text = ""
+        self.answered = False
+
+    @override
+    def write(self, data: str) -> None:
+        if self.answered:
+            return
+        self.text += data
+        if self.stray_enter and "isn't pulled" in self.text:
+            self.send("\n")
+            self.stray_enter = False
+        if "[Y/n]" in self.text:
+            self.answered = True
+            asyncio.get_running_loop().call_soon(self.send, self.answer + "\n")
+
+
+@pytest.mark.parametrize("answer", ["yes", "no", ""])
+async def test_auto_approved_lead_asks_before_pulling_and_runs_without_recording_consent(
+    answer: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
+    lock = tmp_path / "images.lock"
+    lock.write_text(
+        (REGISTRY_FIXTURES / "images.lock").read_text()
+        + "\n[sizes.subfinder]\namd64 = 12000000\narm64 = 34500000\n"
+    )
+    registry = load_registry(adapters_dir=REGISTRY_FIXTURES / "adapters", lock=lock)
+    cli = FakeContainerCli(stdout=FOUND_WWW, missing_images={SUBFINDER_IMAGE})
+    project = await setup_project(tmp_path, containers=cli)
+    async with await Store.open(project) as store, store.write() as tx:
+        await tx.transition_lead(VanteId.parse("l1"), LeadState.APPROVED, actor=Actor.AUTO_APPROVE)
+    model = ScriptedChatModel(
+        script=[
+            ScriptedTurn(
+                tool_calls=(
+                    ScriptedCall("run_adapter", {"name": "subfinder", "entity_ids": ["e1"]}),
+                )
+            ),
+            ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Mapped."}),)),
+        ]
+    )
+    models = iter(
+        [
+            model,
+            ScriptedChatModel(
+                script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),))]
+            ),
+        ]
+    )
+    install_model(monkeypatch, lambda *_: next(models))
+    console, buf = capture_console()
+    with create_pipe_input() as pipe:
+
+        def answer_after_prompt(data: str) -> None:
+            assert not cli.pulls
+            pipe.send_text(data)
+
+        output = PullAnswer(answer_after_prompt, answer)
+        states: list[tuple[str, ...]] = []
+
+        async def done(session: Any, result: Any) -> None:
+            caps = next(c for c in session.capabilities if c.specialist.name == "infra-mapper")
+            states.append(tuple(a.name for a in caps.proposing_allowlist))
+            if answer == "no" and len(states) == 1:
+                cli.missing_images.clear()  # vante tools pull in another terminal
+                pipe.send_text("/run infra-mapper e1\n")
+                return
+            pipe.send_text("/quit\n")
+
+        await asyncio.wait_for(
+            run_session(
+                project,
+                "acme",
+                registry=registry,
+                containers=cli,
+                prompt_input=pipe,
+                prompt_output=output,
+                console=console,
+                on_lead_finished=done,
+            ),
+            timeout=5,
+        )
+    assert "subfinder's image isn't pulled (≈34.5 MB). Pull it now? [Y/n]" in output.text
+    if answer == "no":
+        assert states == [("dns",), ("dns", "subfinder")]
+        assert not cli.pulls
+        assert not cli.runs
+    else:
+        assert cli.pulls == [SUBFINDER_IMAGE]
+        assert len(cli.runs) == 1
+        args = cli.runs[0].args
+        assert args[args.index("--pull") + 1] == "never"
+    assert "Lead l1 (infra-mapper) done." in buf.getvalue()
+    assert (
+        f"+{answer}"
+        not in (project / INVESTIGATIONS_DIR / "acme" / ".history").read_text().splitlines()
+    )
+
+
+@pytest.mark.parametrize("during_render", [False, True])
+async def test_extra_enter_after_quit_confirmation_cannot_consent_to_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_render: bool
+) -> None:
+    install_model(
+        monkeypatch,
+        lambda *_: ScriptedChatModel(
+            script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),))]
+        ),
+    )
+    cli = FakeContainerCli(missing_images={SUBFINDER_IMAGE})
+    project = await setup_project(tmp_path, containers=cli)
+    console, buf = capture_console()
+    with create_pipe_input() as pipe:
+        output = PullAnswer(pipe.send_text, "n", stray_enter=during_render)
+
+        async def start(session: Any, text: str) -> None:
+            await session.dispatch_command("/approve l1")
+            await session.dispatch_command("/quit")
+            await session.dispatcher.drain()
+            pipe.send_text("/quit\n")
+
+        pipe.send_text("start\nn\n" if during_render else "start\nn\n\n")
+        await asyncio.wait_for(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=cli,
+                prompt_input=pipe,
+                prompt_output=output,
+                console=console,
+                on_chat=start,
+            ),
+            timeout=5,
+        )
+
+    assert "Staying in session." in buf.getvalue()
+    assert output.answered
+    assert not cli.pulls
+
+
+async def test_run_rechecks_a_declined_specialists_only_image_after_external_pull(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = FakeContainerCli(missing_images={SUBFINDER_IMAGE}, stdout=FOUND_WWW)
+    project = await setup_project(tmp_path, containers=cli)
+    specialist = Specialist(
+        name="infra-mapper",
+        description="Only subfinder",
+        accepts=frozenset({EntityType.DOMAIN}),
+        adapters=("subfinder",),
+        prompt="Map domains.",
+    )
+    install_model(
+        monkeypatch,
+        lambda *_: ScriptedChatModel(
+            script=[
+                ScriptedTurn(
+                    tool_calls=(
+                        ScriptedCall("run_adapter", {"name": "subfinder", "entity_ids": ["e1"]}),
+                    )
+                ),
+                ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Mapped."}),)),
+            ]
+        ),
+    )
+    console, buf = capture_console()
+    with create_pipe_input() as pipe:
+
+        async def run_twice(session: Any, text: str) -> None:
+            await session.dispatch_command("/approve l1")
+            await session.dispatcher.drain()
+            cli.missing_images.clear()
+            await session.dispatch_command("/run infra-mapper e1")
+            await session.dispatcher.drain()
+            pipe.send_text("/quit\n")
+
+        pipe.send_text("start\n")
+        await asyncio.wait_for(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=cli,
+                specialists={specialist.name: specialist},
+                prompt_input=pipe,
+                prompt_output=PullAnswer(pipe.send_text, "n"),
+                console=console,
+                on_chat=run_twice,
+            ),
+            timeout=5,
+        )
+
+    assert "vante tools pull subfinder" in buf.getvalue()
+    assert "Lead l2 (infra-mapper) done." in buf.getvalue()
+    assert len(cli.runs) == 1
+    assert not cli.pulls

@@ -26,11 +26,12 @@ import httpx
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import NodeCancelledError
 
+from vante.adapters.base import RunnerError
 from vante.adapters.registry import Registry, bundled_registry
 from vante.agents.specialist import SpecialistOutcome, finish_shielded, run_specialist, thread_id
 from vante.blackboard import Blackboard, FinishedLead, finish_lead
 from vante.config import AutoApprovePolicy, Config, load_config, setting_source
-from vante.container_runner import ContainerCli, DockerCli
+from vante.container_runner import ContainerCli, DockerCli, PullError
 from vante.project import INVESTIGATIONS_DIR
 from vante.redaction import process_redactor, sync_redactor
 from vante.schema import VanteId
@@ -41,7 +42,7 @@ from vante.specialists import (
     specialist_capabilities,
 )
 from vante.store import Actor, Lead, LeadState, Store, UnknownIdError
-from vante.tools import SettingSource
+from vante.tools import SettingSource, pull_image
 
 type OnLeadFinished = Callable[[FinishedLead], Awaitable[None] | None]
 type OnLeadError = Callable[[VanteId, BaseException], None]
@@ -65,6 +66,8 @@ class LeadDispatcher:
         containers: ContainerCli | None = None,
         specialists: Mapping[str, Specialist] | None = None,
         session_pulls: SessionPulls | None = None,
+        on_capabilities: Callable[[tuple[SpecialistCapabilities, ...]], None] | None = None,
+        confirm_pull: Callable[[str], Awaitable[bool]] | None = None,
         auto_approve: Callable[[], AutoApprovePolicy] | None = None,
         setting_source: SettingSource | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -81,6 +84,9 @@ class LeadDispatcher:
         self._containers = containers
         self._specialists = specialists
         self._session_pulls = session_pulls
+        self._on_capabilities = on_capabilities
+        self._confirm_pull = confirm_pull
+        self._pull_lock = asyncio.Lock()
         self._auto_approve = auto_approve
         self._setting_source = setting_source
         self._transport = transport
@@ -171,6 +177,48 @@ class LeadDispatcher:
             return []
         return list(await asyncio.gather(*tasks))
 
+    def _context(self, investigation: str) -> tuple[Config, ContainerCli, SettingSource]:
+        inv_dir = self._project / INVESTIGATIONS_DIR / investigation
+        effective_config = (
+            self._config
+            if self._config is not None
+            else load_config(project_dir=self._project, investigation_dir=inv_dir)
+        )
+        cli = (
+            self._containers
+            if self._containers is not None
+            else DockerCli(effective_config.container.cli)
+        )
+        source = self._setting_source
+        if source is None:
+
+            def source(key: str) -> str | None:
+                return setting_source(key, project_dir=self._project, investigation_dir=inv_dir)
+
+        return effective_config, cli, source
+
+    async def current_capabilities(self, investigation: str) -> tuple[SpecialistCapabilities, ...]:
+        """Check local availability with session declines, without prompting or pulling."""
+        config, cli, source = self._context(investigation)
+        return await self._capabilities(config, cli, source)
+
+    async def _capabilities(
+        self, config: Config, cli: ContainerCli, source: SettingSource
+    ) -> tuple[SpecialistCapabilities, ...]:
+        # A concurrent lead can decline an image while the runtime checks are in flight.
+        while True:
+            pulls = self._session_pulls
+            current = await specialist_capabilities(
+                config,
+                self._registry,
+                cli,
+                specialists=self._specialists,
+                source=source,
+                session=pulls,
+            )
+            if pulls is self._session_pulls:
+                return current
+
     async def _run_one(self, lead_id: VanteId) -> FinishedLead:
         async with self._specialist_semaphore:
             try:
@@ -180,34 +228,14 @@ class LeadDispatcher:
             if lead.state is not LeadState.APPROVED:
                 raise LeadDispatchError(f"lead {lead.id} is {lead.state.value}, not approved")
 
-            inv_dir = self._project / INVESTIGATIONS_DIR / lead.investigation
-            effective_config = (
-                self._config
-                if self._config is not None
-                else load_config(project_dir=self._project, investigation_dir=inv_dir)
-            )
+            effective_config, cli, source = self._context(lead.investigation)
             sync_redactor(effective_config)
-            cli = (
-                self._containers
-                if self._containers is not None
-                else DockerCli(effective_config.container.cli)
+            caps_list, pull_error = await self._prepare_capabilities(
+                lead, effective_config, cli, source
             )
-            source = self._setting_source
-            if source is None:
-
-                def source(key: str) -> str | None:
-                    return setting_source(key, project_dir=self._project, investigation_dir=inv_dir)
-
-            caps_list = await specialist_capabilities(
-                effective_config,
-                self._registry,
-                cli,
-                specialists=self._specialists,
-                source=source,
-                session=self._session_pulls,
-            )
-            caps_by_name = {c.specialist.name: c for c in caps_list}
-            caps = caps_by_name.get(lead.specialist)
+            if self._on_capabilities is not None:
+                self._on_capabilities(caps_list)
+            caps = next((c for c in caps_list if c.specialist.name == lead.specialist), None)
 
             if await _is_retried_failed_lead(self._store, lead):
                 await self._checkpointer.adelete_thread(thread_id(lead.id))
@@ -222,7 +250,14 @@ class LeadDispatcher:
                     running_lead = await tx.transition_lead(
                         lead.id, LeadState.RUNNING, actor=Actor.SYSTEM
                     )
-                outcome = await self._run_specialist(running_lead, caps, effective_config, cli)
+                if pull_error is not None:
+                    outcome = SpecialistOutcome(error=pull_error)
+                else:
+                    outcome = await self._run_specialist(running_lead, caps, effective_config, cli)
+                # Proposals use current availability, independent of the starting allowlist.
+                caps_list = await self._capabilities(effective_config, cli, source)
+                if self._on_capabilities is not None:
+                    self._on_capabilities(caps_list)
                 policy = (
                     self._auto_approve()
                     if self._auto_approve is not None
@@ -251,6 +286,46 @@ class LeadDispatcher:
                 if inspect.isawaitable(callback_result):
                     await callback_result
             return finished
+
+    async def _prepare_capabilities(
+        self, lead: Lead, config: Config, cli: ContainerCli, source: SettingSource
+    ) -> tuple[tuple[SpecialistCapabilities, ...], str | None]:
+        """Resolve missing images before starting the lead, returning any pull failure."""
+
+        async def refresh() -> tuple[SpecialistCapabilities, ...]:
+            return await self._capabilities(config, cli, source)
+
+        if self._confirm_pull is None:
+            return await refresh(), None
+        # Check inside the lock so waiting leads see the preceding answer.
+        async with self._pull_lock:
+            capabilities = await refresh()
+            missing = [
+                a.name
+                for caps in capabilities
+                if caps.specialist.name == lead.specialist
+                for a in caps.proposing_allowlist
+                if a.pullable
+            ]
+            for name in missing:
+                if not await self._confirm_pull(name):
+                    pulls = self._session_pulls or SessionPulls()
+                    self._session_pulls = SessionPulls(
+                        approved=pulls.approved - {name},
+                        declined=pulls.declined | {name},
+                    )
+                    continue
+                try:
+                    await pull_image(
+                        cli, self._registry.images[name], platform=config.container.platform
+                    )
+                except (PullError, RunnerError) as error:
+                    detail = process_redactor().redact_text(str(error))
+                    return (
+                        await refresh(),
+                        f"couldn't pull {name}: {detail} (run `vante tools pull {name}`)",
+                    )
+            return (await refresh() if missing else capabilities), None
 
     async def _run_specialist(
         self,
@@ -320,7 +395,9 @@ def _unstartable_reason(capabilities: SpecialistCapabilities) -> str:
         )
     parts: list[str] = []
     for adapter in capabilities.adapters:
-        if adapter.pullable:
+        if adapter.pullable or (
+            capabilities.session and adapter.name in capabilities.session.declined
+        ):
             parts.append(
                 f"{adapter.name}: image not pulled yet (run `vante tools pull {adapter.name}`)"
             )

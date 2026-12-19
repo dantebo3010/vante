@@ -879,3 +879,125 @@ async def test_on_error_retrieves_background_failure_outside_specialist(
     assert len(errors) == 1
     assert errors[0][0] == lead.id
     assert "callback blew up" in str(errors[0][1])
+
+
+async def test_concurrent_leads_share_one_decline_and_fail_with_pull_hint(project: Path) -> None:
+    containers = FakeContainerCli(missing_images={SUBFINDER_IMAGE})
+    specialist = Specialist(
+        name="subfinder-only",
+        description="Only subfinder",
+        accepts=frozenset({EntityType.DOMAIN}),
+        adapters=("subfinder",),
+        prompt="Run subfinder.",
+    )
+    questions: list[str] = []
+
+    async def decline(name: str) -> bool:
+        questions.append(name)
+        await asyncio.sleep(0)
+        return False
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        leads = [await create_approved_lead(store, specialist=specialist.name) for _ in range(2)]
+        dispatcher = LeadDispatcher(
+            project=project,
+            store=store,
+            checkpointer=checkpointer,
+            registry=fixture_registry(),
+            containers=containers,
+            specialists={specialist.name: specialist},
+            confirm_pull=decline,
+        )
+        results = await asyncio.gather(*(dispatcher.run_lead(lead.id) for lead in leads))
+        assert questions == ["subfinder"]
+        assert not containers.pulls
+        for result in results:
+            assert result.lead.state is LeadState.FAILED
+            assert "vante tools pull subfinder" in (result.lead.error or "")
+
+
+async def test_failed_pull_finishes_lead_with_retry_hint(project: Path) -> None:
+    containers = FakeContainerCli(
+        missing_images={SUBFINDER_IMAGE}, pull_errors={SUBFINDER_IMAGE: "registry offline"}
+    )
+
+    async def accept(name: str) -> bool:
+        return True
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        lead = await create_approved_lead(store)
+        dispatcher = LeadDispatcher(
+            project=project,
+            store=store,
+            checkpointer=checkpointer,
+            registry=fixture_registry(),
+            containers=containers,
+            confirm_pull=accept,
+        )
+        result = await dispatcher.run_lead(lead.id)
+        assert result.lead.state is LeadState.FAILED
+        assert "registry offline" in (result.lead.error or "")
+        assert "vante tools pull subfinder" in (result.lead.error or "")
+
+
+async def test_finishing_lead_cannot_propose_a_specialist_declined_while_it_ran(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dns_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_dns(request: httpx.Request) -> httpx.Response:
+        dns_started.set()
+        await release.wait()
+        return replay_fixtures(request)
+
+    async def decline(name: str) -> bool:
+        assert name == "subfinder"
+        return False
+
+    specialists = {
+        name: Specialist(
+            name=name,
+            description=name,
+            accepts=frozenset({EntityType.DOMAIN}),
+            adapters=(adapter,),
+            prompt="Map domains.",
+        )
+        for name, adapter in (("dns-only", "dns"), ("subfinder-only", "subfinder"))
+    }
+    model = ScriptedChatModel(
+        script=[
+            ScriptedTurn(
+                tool_calls=(ScriptedCall("run_adapter", {"name": "dns", "entity_ids": ["e1"]}),)
+            ),
+            ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Mapped."}),)),
+        ]
+    )
+    install_model(monkeypatch, lambda *_: model)
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        first = await create_approved_lead(store, specialist="dns-only")
+        second = await create_approved_lead(store, specialist="subfinder-only")
+        dispatcher = LeadDispatcher(
+            project=project,
+            store=store,
+            checkpointer=checkpointer,
+            registry=fixture_registry(),
+            containers=FakeContainerCli(missing_images={SUBFINDER_IMAGE}),
+            specialists=specialists,
+            confirm_pull=decline,
+            transport=httpx.MockTransport(delayed_dns),
+            auto_approve=lambda: AutoApprovePolicy.PASSIVE,
+        )
+        running = dispatcher.start(first.id)
+        try:
+            await asyncio.wait_for(dns_started.wait(), timeout=3)
+            declined = await dispatcher.run_lead(second.id)
+            assert declined.lead.state is LeadState.FAILED
+        finally:
+            release.set()
+        finished = await running
+        assert finished.lead.state is LeadState.DONE
+        assert [(p.specialist, p.state) for p in finished.proposals] == [
+            ("dns-only", LeadState.APPROVED)
+        ]
