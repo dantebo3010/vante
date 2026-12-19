@@ -18,7 +18,7 @@ from prompt_toolkit.completion import Completer
 from prompt_toolkit.filters import Condition, Filter, has_completions
 from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.history import History
-from prompt_toolkit.input import Input
+from prompt_toolkit.input import Input, create_pipe_input
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.key_binding.key_processor import KeyProcessor
@@ -34,7 +34,7 @@ from vante.progress import JobProgress
 
 _SHORTCUTS = (
     "/ for commands · tab to complete · ↑/↓ for history · ctrl+j to toggle jobs\n"
-    "ctrl+c to clear the input or discard a chat turn · ctrl+d to quit"
+    "ctrl+c to clear input · esc or ctrl+c to discard chat · ctrl+d to quit"
 )
 
 
@@ -81,9 +81,14 @@ class BottomPanel:
         investigation: str,
         policy: Callable[[], str],
         status: Callable[[], str] = _empty_slot,
+        interrupt: Callable[[], bool] | None = None,
+        queued: Callable[[], str] = _empty_slot,
         progress: JobProgress,
     ) -> None:
         self._question = ""
+        self._refresh: Callable[[], None] | None = None
+        self._status = status
+        self._interrupt = interrupt
         self._tokens = 0
         self._progress = progress
         self._expanded = False
@@ -112,6 +117,10 @@ class BottomPanel:
         layout = HSplit(
             [
                 _slot(status),
+                ConditionalContainer(
+                    Window(FormattedTextControl(queued), style="dim", height=1),
+                    Condition(lambda: bool(queued())),
+                ),
                 _slot(self._jobs),
                 ConditionalContainer(self._editor.window, ~asking),
                 ConditionalContainer(self._answer.window, asking),
@@ -168,6 +177,11 @@ class BottomPanel:
         keys = KeyBindings()
         empty_input = Condition(lambda: not self._editor.buffer.text)
 
+        @keys.add("escape", filter=~asking & empty_input)
+        def interrupt_chat(event: KeyPressEvent) -> None:
+            if self._interrupt:
+                self._interrupt()
+
         @keys.add("c-j")
         def toggle_jobs(event: KeyPressEvent) -> None:
             if len(self._progress.jobs()) > 3:
@@ -176,6 +190,8 @@ class BottomPanel:
         @keys.add("c-c")
         @keys.add("<sigint>")
         def cancel(event: KeyPressEvent) -> None:
+            if not asking() and self._interrupt and self._interrupt():
+                return
             event.app.exit(exception=KeyboardInterrupt())
 
         @keys.add("c-d", filter=asking | empty_input)
@@ -199,6 +215,22 @@ class BottomPanel:
         output.cursor_goto(rows, 1)
         output.write("\n" * rows)
         output.flush()
+
+    async def startup_status(self, status: Callable[[], str]) -> None:
+        """Show startup report progress without consuming the analyst's typeahead."""
+        with create_pipe_input() as idle:
+            app = Application[None](
+                layout=Layout(Window(FormattedTextControl(status), height=1)),
+                input=idle,
+                output=self._app.output,
+                erase_when_done=True,
+                refresh_interval=0.25,
+            )
+            await app.run_async(handle_sigint=False)
+
+    def redraw(self) -> None:
+        if self._refresh is not None:
+            self._refresh()
 
     def add_tokens(self, count: int) -> None:
         """Add LLM tokens used in this session to the footer total."""
@@ -231,15 +263,17 @@ class BottomPanel:
             if timer is not None:
                 timer.cancel()
                 timer = None
-            if any(job.started_at is not None for job in self._progress.jobs()):
+            if self._status() or any(job.started_at is not None for job in self._progress.jobs()):
                 timer = asyncio.get_running_loop().call_later(1, refresh)
             self._app.invalidate()
 
         unsubscribe = self._progress.subscribe(refresh)
+        self._refresh = refresh
         try:
             refresh()
             return await self._app.run_async()
         finally:
+            self._refresh = None
             unsubscribe()
             if timer is not None:
                 timer.cancel()

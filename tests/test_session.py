@@ -148,21 +148,30 @@ async def test_session_opens_with_compact_header_and_keeps_detail_in_status(
 
     with create_pipe_input() as pipe:
         output = PanelOutput()
-        pipe.send_text("Which domains are known?\n/status\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(stdout=FOUND_WWW),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=output,
-            console=console,
+        pipe.send_text("Which domains are known?\n")
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(stdout=FOUND_WWW),
+                transport=dns_transport(),
+                prompt_input=pipe,
+                prompt_output=output,
+                console=console,
+            )
         )
+        try:
+            async with asyncio.timeout(5):
+                await output.showing("30 tokens")
+                while "Worked for" not in buf.getvalue():
+                    await asyncio.sleep(0.01)
+        finally:
+            pipe.send_text("/status\n/quit\n")
+            await asyncio.wait_for(task, 5)
 
     assert "claude-sonnet-5-5 · acme · auto: off · 0 tokens" in output.text
     assert "0 running · 0 queued · 1 proposed lead · ? for shortcuts" in output.text
-    assert "30 tokens" in output.text
     out = buf.getvalue()
     header, detail = out.split("› /status")
     assert f"vante {__version__}" in header
@@ -1355,6 +1364,7 @@ async def test_report_uses_policy_at_proposal_time_and_updates_brief(
     )
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else specialist)
     console, buf = capture_console()
+    output = PanelOutput()
     with create_pipe_input() as pipe:
         pipe.send_text("/auto passive\n/approve l1\n")
         task = asyncio.create_task(
@@ -1364,13 +1374,15 @@ async def test_report_uses_policy_at_proposal_time_and_updates_brief(
                 registry=fixture_registry(),
                 containers=FakeContainerCli(stdout=FOUND_WWW),
                 prompt_input=pipe,
-                prompt_output=DummyOutput(),
+                prompt_output=output,
                 console=console,
             )
         )
         try:
             async with asyncio.timeout(3):
                 await started.wait()
+                await output.showing("Reporting on l1…")
+                assert "esc to interrupt" not in output.screen()
                 pipe.send_text("/auto off\n")
                 while "Auto-approve policy set to off" not in buf.getvalue():
                     await asyncio.sleep(0.01)
@@ -1386,19 +1398,36 @@ async def test_report_uses_policy_at_proposal_time_and_updates_brief(
         assert (await store.get_investigation("acme")).brief == "Check the perimeter again."
 
 
-async def scripted_session(project: Path, lines: str) -> str:
-    console, buf = capture_console()
+async def scripted_session(
+    project: Path,
+    lines: str,
+    *steps: tuple[str, str],
+    output: PanelOutput | None = None,
+    capture: tuple[Console, io.StringIO] | None = None,
+) -> str:
+    console, buf = capture or capture_console()
     with create_pipe_input() as pipe:
-        pipe.send_text(lines + "/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                prompt_input=pipe,
+                prompt_output=output or DummyOutput(),
+                console=console,
+            )
         )
+        try:
+            async with asyncio.timeout(5):
+                pipe.send_text(lines)
+                for marker, reply in steps:
+                    while marker not in buf.getvalue():
+                        await asyncio.sleep(0.01)
+                    pipe.send_text(reply)
+        finally:
+            pipe.send_text("/quit\ny\n")
+            await asyncio.wait_for(task, 5)
     return buf.getvalue()
 
 
@@ -1411,13 +1440,15 @@ async def test_reopen_delivers_pending_reports_before_commands_and_resumes_threa
         script=["First answer.", "**Retry** needed.", "New brief.", "Last answer."]
     )
     install_model(monkeypatch, lambda *_: agent)
-    await scripted_session(project, "First question\n")
+    await scripted_session(project, "First question\n", ("Worked for", ""))
     async with await Store.open(project) as store, store.write() as tx:
         lid = VanteId.parse("l1")
         await tx.transition_lead(lid, LeadState.APPROVED, actor=Actor.ANALYST)
         await tx.transition_lead(lid, LeadState.RUNNING, actor=Actor.SYSTEM)
         await tx.transition_lead(lid, LeadState.FAILED, actor=Actor.SYSTEM, error="timeout")
-    out = await scripted_session(project, "/jobs\nFollow up\n")
+    output = PanelOutput()
+    out = await scripted_session(project, "/jobs\nFollow up\n", ("Last answer.", ""), output=output)
+    assert "Reporting on l1" in output.text
     assert out.index("● Retry needed.") < out.index("No jobs running.")
     assert "New brief." not in out
     assert "Last answer." in out
@@ -1435,7 +1466,7 @@ async def test_provider_error_is_redacted_and_commands_still_work(
         raise RuntimeError("Provider rejected sensitive-key")
 
     install_model(monkeypatch, fail)
-    out = await scripted_session(project, "Hello\n/jobs\n")
+    out = await scripted_session(project, "Hello\n", ("vante setup", "/jobs\n"))
     assert "sensitive-key" not in out
     assert "Provider rejected [REDACTED:" in out
     assert out.index("vante setup") < out.index("No jobs running.")
@@ -1447,21 +1478,27 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
 ) -> None:
     project = await setup_project(tmp_path)
     console, buf = capture_console()
+    output = PanelOutput()
     finished = asyncio.Event()
+    release = asyncio.Event()
     streaming = asyncio.Event()
 
     class SpecialistModel(ScriptedChatModel):
         @override
         async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
             await streaming.wait()
+            await output.showing("example.com · ✻ Thinking…")
             return await super()._agenerate(*args, **kwargs)
 
     class ChatModel(ScriptedChatModel):
         @override
         async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+            if streaming.is_set():
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Follow-up answer."))
+                return
             yield ChatGenerationChunk(message=AIMessageChunk(content="Chat "))
             streaming.set()
-            await finished.wait()
+            await release.wait()
             yield ChatGenerationChunk(message=AIMessageChunk(content="complete."))
 
     specialist = SpecialistModel(
@@ -1471,7 +1508,7 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else specialist)
 
     with create_pipe_input() as pipe:
-        pipe.send_text("/approve l1\nQuestion\n")
+        pipe.send_text("/approve l1\nQuestion\nFollow up\n")
         task = asyncio.create_task(
             run_session(
                 project,
@@ -1479,16 +1516,20 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
                 registry=fixture_registry(),
                 containers=FakeContainerCli(),
                 prompt_input=pipe,
-                prompt_output=DummyOutput(),
+                prompt_output=output,
                 console=console,
                 on_lead_finished=lambda *_: _set_event(finished),
             )
         )
         try:
             async with asyncio.timeout(5):
-                while (
-                    "Report delivered." not in buf.getvalue() or "complete." not in buf.getvalue()
-                ):
+                await finished.wait()
+                await output.showing("0 running · 0 queued")
+                assert "Thinking…" in output.screen()
+                assert "⎿ l1" not in output.screen()
+                assert "Lead l1" not in buf.getvalue()
+                release.set()
+                while buf.getvalue().count("Worked for") < 4:
                     await asyncio.sleep(0.01)
         finally:
             pipe.send_text("/quit\n")
@@ -1497,6 +1538,9 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
     assert "Chat complete.\n⎿ Lead l1 (infra-mapper) done.\n" in out
     assert out.index("Chat complete.") < out.index("Report delivered.")
     assert out.count("Report delivered.") == 1
+    assert (
+        out.index("Report delivered.") < out.index("› Follow up") < out.index("Follow-up answer.")
+    )
 
 
 @pytest.mark.parametrize("passive", [False, True])
@@ -1549,7 +1593,10 @@ async def test_ctrl_c_discards_only_chat_keeps_history_and_proposal(
     try:
         policy = "/auto passive\n" if passive else ""
         out = await scripted_session(
-            project, policy + "First\nDiscard this\n/jobs\nTry again\n/quit\ny\n"
+            project,
+            policy + "First\nDiscard this\n",
+            ("Chat turn discarded.", "/jobs\nTry again\n"),
+            ("Next answer.", ""),
         )
         if passive:
             assert "No jobs running." not in out
@@ -1746,7 +1793,16 @@ async def test_extra_enter_after_quit_confirmation_cannot_consent_to_pull(
     project = await setup_project(tmp_path, containers=cli)
     console, buf = capture_console()
     with create_pipe_input() as pipe:
-        output = PullAnswer(pipe.send_text, "n", stray_enter=during_render)
+
+        class QuitThenPull(PullAnswer):
+            @override
+            def write(self, data: str) -> None:
+                before = self.text
+                super().write(data)
+                if "[y/N]" in self.text and "[y/N]" not in before:
+                    pipe.send_text("n\n" if during_render else "n\n\n")
+
+        output = QuitThenPull(pipe.send_text, "n", stray_enter=during_render)
 
         async def start(session: Any, text: str) -> None:
             await session.dispatch_command("/approve l1")
@@ -1754,7 +1810,7 @@ async def test_extra_enter_after_quit_confirmation_cannot_consent_to_pull(
             await session.dispatcher.drain()
             pipe.send_text("/quit\n")
 
-        pipe.send_text("start\nn\n" if during_render else "start\nn\n\n")
+        pipe.send_text("start\n")
         await asyncio.wait_for(
             run_session(
                 project,
@@ -2008,6 +2064,147 @@ async def test_jobs_detail_of_an_undispatched_lead_help_and_invalid_ids(tmp_path
     assert "Usage: /jobs [<lead-id>]" in out
 
 
+async def test_live_commands_and_queued_chat_preserve_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
+    project = await setup_project(tmp_path)
+    output = PanelOutput()
+    console, buf = capture_console()
+    release = asyncio.Event()
+    messages: list[str] = []
+
+    async def chat(_: Any, message: str) -> None:
+        messages.append(message)
+        await release.wait()
+
+    async with asyncio.timeout(5):
+        with create_pipe_input() as pipe:
+            task = asyncio.create_task(
+                run_session(
+                    project,
+                    "acme",
+                    registry=fixture_registry(),
+                    containers=FakeContainerCli(),
+                    prompt_input=pipe,
+                    prompt_output=output,
+                    console=console,
+                    on_chat=chat,
+                )
+            )
+            try:
+                pipe.send_text("first\n")
+                await output.showing("Thinking…")
+                pipe.send_text("second sensitive-key\nthird\n/jobs\ndraft")
+                await output.showing("queued: second [REDACTED:")
+                await output.showing("❯ draft")
+                assert "sensitive-key" not in output.screen()
+                assert "No jobs running." in buf.getvalue()
+                assert messages == ["first"]
+                release.set()
+                while buf.getvalue().count("Worked for") < 3:
+                    await asyncio.sleep(0.01)
+                assert messages == ["first", "second sensitive-key", "third"]
+                await output.showing("❯ draft")
+                assert not output.colours
+            finally:
+                release.set()
+                pipe.send_text("\x03/quit\n")
+                await task
+
+
+@pytest.mark.parametrize("interrupt", ["\x1b", "\x03"], ids=["esc", "ctrl-c"])
+async def test_interrupt_chat_with_queued_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
+) -> None:
+    project = await setup_project(tmp_path)
+    output = PanelOutput()
+    console, buf = capture_console()
+    started = asyncio.Event()
+
+    class BlockOnce(ScriptedChatModel):
+        @override
+        async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
+            if not started.is_set():
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Partial reply. " * 32))
+                started.set()
+                await asyncio.Event().wait()
+            result = await super()._agenerate(*args, **kwargs)
+            yield ChatGenerationChunk(message=AIMessageChunk(content=result.generations[0].text))
+
+    model = BlockOnce(script=["Kept."])
+    install_model(monkeypatch, lambda *_: model)
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                prompt_input=pipe,
+                prompt_output=output,
+                console=console,
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                pipe.send_text("discard me\n")
+                await started.wait()
+                pipe.send_text("keep me\n/jobs\ndraft\x1b")
+                await output.showing("Thinking… 1s")
+                assert "❯ draft" in output.screen()
+                assert "No jobs running." in buf.getvalue()
+                pipe.send_text("\x15" + interrupt)
+                while "Worked for" not in buf.getvalue():
+                    await asyncio.sleep(0.01)
+        finally:
+            pipe.send_text("/quit\n")
+            await asyncio.wait_for(task, 5)
+    assert "Kept." in buf.getvalue()
+    assert buf.getvalue().count("Chat turn discarded.") == 1
+    assert buf.getvalue().count("Worked for") == 1
+    assert "discard me" not in [m.content for m in model.calls[-1].messages]
+
+
+async def test_quit_cancels_chat_and_drops_unsent_messages(tmp_path: Path) -> None:
+    project = await setup_project(tmp_path)
+    output = PanelOutput()
+    console, buf = capture_console()
+    messages: list[str] = []
+    stopped = asyncio.Event()
+
+    async def chat(_: Any, text: str) -> None:
+        messages.append(text)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                prompt_input=pipe,
+                prompt_output=output,
+                console=console,
+                on_chat=chat,
+            )
+        )
+        try:
+            pipe.send_text("first\nsecond\n")
+            await asyncio.wait_for(output.showing("queued: second"), 5)
+        finally:
+            pipe.send_text("/quit\n")
+            await asyncio.wait_for(task, 5)
+    assert stopped.is_set()
+    assert messages == ["first"]
+    assert "Worked for" not in buf.getvalue()
+
+
 @pytest.mark.parametrize("no_color", ["", "1"])
 async def test_analyst_band_fills_terminal_and_redacts_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_color: str
@@ -2018,17 +2215,9 @@ async def test_analyst_band_fills_terminal_and_redacts_input(
     buf = io.StringIO()
     console = Console(file=buf, width=64, force_terminal=True, color_system="standard")
     install_model(monkeypatch, lambda *_: ScriptedChatModel(script=["## Findings"]))
-    with create_pipe_input() as pipe:
-        pipe.send_text("check sensitive-key\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    await scripted_session(
+        project, "check sensitive-key\n", ("Worked for", ""), capture=(console, buf)
+    )
     out = buf.getvalue()
     assert "sensitive-key" not in out
     line = next(line for line in out.splitlines() if "check " in line)
@@ -2065,17 +2254,7 @@ async def test_reply_appends_complete_markdown_blocks_once_after_redaction(
             yield ChatGenerationChunk(message=AIMessageChunk(content="key\n```\n\n**Done**"))
 
     install_model(monkeypatch, lambda *_: ChatModel(script=[]))
-    with create_pipe_input() as pipe:
-        pipe.send_text("Question\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    await scripted_session(project, "Question\n", ("Worked for", ""), capture=(console, buf))
     assert "● First block" in midway[0]
     assert "literal" not in midway[0]
     out = buf.getvalue()
