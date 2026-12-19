@@ -29,7 +29,7 @@ from langgraph.errors import NodeCancelledError
 from vante.adapters.registry import Registry, bundled_registry
 from vante.agents.specialist import SpecialistOutcome, finish_shielded, run_specialist, thread_id
 from vante.blackboard import Blackboard, FinishedLead, finish_lead
-from vante.config import Config, load_config, setting_source
+from vante.config import AutoApprovePolicy, Config, load_config, setting_source
 from vante.container_runner import ContainerCli, DockerCli
 from vante.project import INVESTIGATIONS_DIR
 from vante.redaction import process_redactor, sync_redactor
@@ -44,6 +44,7 @@ from vante.store import Actor, Lead, LeadState, Store, UnknownIdError
 from vante.tools import SettingSource
 
 type OnLeadFinished = Callable[[FinishedLead], Awaitable[None] | None]
+type OnLeadError = Callable[[VanteId, BaseException], None]
 
 
 class LeadDispatchError(Exception):
@@ -64,11 +65,13 @@ class LeadDispatcher:
         containers: ContainerCli | None = None,
         specialists: Mapping[str, Specialist] | None = None,
         session_pulls: SessionPulls | None = None,
+        auto_approve: Callable[[], AutoApprovePolicy] | None = None,
         setting_source: SettingSource | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         network: httpcore.AsyncNetworkBackend | None = None,
         llm_network: httpcore2.NetworkBackend | None = None,
         on_finish: OnLeadFinished | None = None,
+        on_error: OnLeadError | None = None,
     ) -> None:
         self._project = project.resolve()
         self._store = store
@@ -78,11 +81,13 @@ class LeadDispatcher:
         self._containers = containers
         self._specialists = specialists
         self._session_pulls = session_pulls
+        self._auto_approve = auto_approve
         self._setting_source = setting_source
         self._transport = transport
         self._network = network
         self._llm_network = llm_network
         self._on_finish = on_finish
+        self._on_error = on_error
 
         project_config = config if config is not None else load_config(project_dir=self._project)
         self._specialist_semaphore = asyncio.Semaphore(project_config.concurrency.specialists)
@@ -102,13 +107,18 @@ class LeadDispatcher:
             name=f"vante-{thread_id(lead_id)}",
         )
         self._tasks[lead_id] = task
-        task.add_done_callback(lambda done, lid=lead_id: self._forget(lid, done))
+        task.add_done_callback(lambda done, lid=lead_id: self._on_task_done(lid, done))
         return task
 
-    def _forget(self, lead_id: VanteId, task: asyncio.Task[FinishedLead]) -> None:
-        """Stop tracking `task`, unless `lead_id` has already been restarted as a newer task."""
+    def _on_task_done(self, lead_id: VanteId, task: asyncio.Task[FinishedLead]) -> None:
+        """Untrack `task` and retrieve/report unexpected background failures via `on_error`."""
         if self._tasks.get(lead_id) is task:
             del self._tasks[lead_id]
+        if task.cancelled() or self._on_error is None:
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._on_error(lead_id, exc)
 
     async def run_lead(self, lead_id: VanteId) -> FinishedLead:
         """Run one approved lead to completion and return its `FinishedLead`."""
@@ -131,7 +141,8 @@ class LeadDispatcher:
     async def cancel(self, lead_id: VanteId) -> bool:
         """Cancel a running or queued lead task and wait for its clean rollback to `approved`.
 
-        Returns `True` if a live task was cancelled, `False` if `lead_id` was not active.
+        Returns `True` if a live task was cancelled, `False` if `lead_id` was not active
+        or ended with an error rather than cancellation.
         """
         task = self._tasks.get(lead_id)
         if task is None or task.done():
@@ -141,6 +152,8 @@ class LeadDispatcher:
             await task
         except asyncio.CancelledError:
             return True
+        except Exception:
+            return False
         return False
 
     async def cancel_all(self) -> None:
@@ -195,7 +208,6 @@ class LeadDispatcher:
             )
             caps_by_name = {c.specialist.name: c for c in caps_list}
             caps = caps_by_name.get(lead.specialist)
-            blackboard = Blackboard.from_config(effective_config, caps_list)
 
             if await _is_retried_failed_lead(self._store, lead):
                 await self._checkpointer.adelete_thread(thread_id(lead.id))
@@ -211,6 +223,16 @@ class LeadDispatcher:
                         lead.id, LeadState.RUNNING, actor=Actor.SYSTEM
                     )
                 outcome = await self._run_specialist(running_lead, caps, effective_config, cli)
+                policy = (
+                    self._auto_approve()
+                    if self._auto_approve is not None
+                    else effective_config.auto_approve
+                )
+                blackboard = Blackboard(
+                    specialists=caps_list,
+                    policy=policy,
+                    max_depth=effective_config.blackboard.max_depth,
+                )
                 finished = await finish_lead(
                     self._store,
                     lead.id,
