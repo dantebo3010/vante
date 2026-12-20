@@ -9,8 +9,7 @@ from pathlib import Path
 from typing import override
 
 from fake_containers import FakeContainerCli
-from fake_terminal import create_pipe_input
-from prompt_toolkit.output import DummyOutput
+from fake_terminal import PanelOutput, Script
 from rich.console import Console
 from test_session import environment, fixture_registry, setup_project
 from test_session_claims import review
@@ -80,7 +79,7 @@ def dump(project: Path) -> list[tuple[object, ...]]:
         conn.close()
 
 
-class Answer(DummyOutput):
+class Answer(PanelOutput):
     """Answer the first yes/no question once it is on screen, after `before` runs."""
 
     def __init__(self, send: Callable[[str], None], answer: str, before: Callable[[], None]):
@@ -98,7 +97,7 @@ class Answer(DummyOutput):
         if QUESTION in self.text:
             self.answered = True
             self.before()
-            asyncio.get_running_loop().call_soon(self.send, self.answer)
+            self.after_paint = lambda: self.send(self.answer)
 
 
 async def answered(
@@ -113,30 +112,28 @@ async def answered(
     """Run `command`, give `answer` to its question, wait for `done`, then run `then`."""
     buf = io.StringIO()
     console = Console(file=buf, width=240, no_color=True)
-    with create_pipe_input() as pipe:
-        output = Answer(pipe.send_text, answer, before)
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    output = Answer(pipe.send_text, answer, before)
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, console),
         )
-        try:
-            async with asyncio.timeout(5):
-                pipe.send_text(command)
-                while done not in buf.getvalue():
-                    await asyncio.sleep(0.01)
-                pipe.send_text(then)
-                if then:
-                    await asyncio.sleep(0.2)
-        finally:
-            pipe.send_text("/quit\ny\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            pipe.send_text(command)
+            while done not in buf.getvalue():
+                await asyncio.sleep(0.01)
+            pipe.send_text(then)
+            if then:
+                await asyncio.sleep(0.2)
+    finally:
+        pipe.send_text("/quit\ny\n")
+        await asyncio.wait_for(task, 5)
     return buf.getvalue(), output
 
 

@@ -3,7 +3,6 @@
 import asyncio
 import io
 import os
-import signal
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, override
@@ -12,12 +11,10 @@ import httpx
 import pytest
 from fake_containers import DAEMON_DOWN, FakeContainerCli, jsonl
 from fake_llm import FAKE_LEAD, ScriptedCall, ScriptedChatModel, ScriptedTurn
-from fake_terminal import PanelOutput, create_pipe_input
+from fake_terminal import PanelOutput, Script
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
-from prompt_toolkit.output import DummyOutput
 from rich.console import Console
-from rich.text import Text
 from test_adapters_dns import RESOLVER, replay_fixtures
 
 from vante import __version__, llm
@@ -149,29 +146,27 @@ async def test_session_opens_with_compact_header_and_keeps_detail_in_status(
     project = await setup_project(tmp_path, purpose="Check external attack surface")
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        output = PanelOutput()
-        pipe.send_text("Which domains are known?\n")
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    output = PanelOutput()
+    pipe.send_text("Which domains are known?\n")
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(output, console),
         )
-        try:
-            async with asyncio.timeout(5):
-                await output.showing("30 tokens")
-                while "Worked for" not in buf.getvalue():
-                    await asyncio.sleep(0.01)
-        finally:
-            pipe.send_text("/status\n/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            await output.showing("30 tokens")
+            while "Worked for" not in buf.getvalue():
+                await asyncio.sleep(0.01)
+    finally:
+        pipe.send_text("/status\n/quit\n")
+        await asyncio.wait_for(task, 5)
 
     assert f"{FAKE_LEAD} · acme · auto: off · 0 tokens" in output.text
     assert "0 running · 0 queued · 1 proposed lead · ? for shortcuts" in output.text
@@ -224,24 +219,22 @@ async def test_recovery_notice_at_start_and_stored_brief_in_status(
         results={"info": Completed(exit_status=1, stdout="", stderr=DAEMON_DOWN)}
     )
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=stopped,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=lambda _s, _f: _set_event(finished_event),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=stopped,
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=lambda _s, _f: _set_event(finished_event),
         )
-        # Recovered lead l1 was auto-dispatched and fails immediately (specialist disabled).
-        await asyncio.wait_for(finished_event.wait(), timeout=5.0)
-        pipe.send_text("/status\n/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    # Recovered lead l1 was auto-dispatched and fails immediately (specialist disabled).
+    await asyncio.wait_for(finished_event.wait(), timeout=5.0)
+    pipe.send_text("/status\n/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     header, detail = out.split("› /status")
@@ -262,19 +255,17 @@ async def test_second_session_on_same_project_fails_with_lock_message(tmp_path: 
     project = await setup_project(tmp_path)
     console, _ = capture_console()
     async with project_lock(project):
-        with create_pipe_input() as pipe:
-            pipe.send_text("/quit\n")
-            with pytest.raises(ProjectLockedError, match="open in another session"):
-                await run_session(
-                    project,
-                    "acme",
-                    registry=fixture_registry(),
-                    containers=FakeContainerCli(),
-                    transport=dns_transport(),
-                    prompt_input=pipe,
-                    prompt_output=DummyOutput(),
-                    console=console,
-                )
+        pipe = Script()
+        pipe.send_text("/quit\n")
+        with pytest.raises(ProjectLockedError, match="open in another session"):
+            await run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                transport=dns_transport(),
+                driver=pipe.drive(PanelOutput(), console),
+            )
 
 
 async def test_scripted_session_leads_approve_runs_in_background_and_proposes_followup(
@@ -303,24 +294,22 @@ async def test_scripted_session_leads_approve_runs_in_background_and_proposes_fo
     finished_event = asyncio.Event()
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=lambda _s, _f: _set_event(finished_event),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=lambda _s, _f: _set_event(finished_event),
         )
-        pipe.send_text("/leads\n/approve l1\n")
-        await asyncio.wait_for(finished_event.wait(), timeout=5.0)
-        pipe.send_text("/leads\n/leads proposed\n/leads done\n/jobs l1\n/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/leads\n/approve l1\n")
+    await asyncio.wait_for(finished_event.wait(), timeout=5.0)
+    pipe.send_text("/leads\n/leads proposed\n/leads done\n/jobs l1\n/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "l1" in out
@@ -385,18 +374,16 @@ async def test_dismiss_accepts_ranges_and_multiple_ids_and_is_audited_as_analyst
         )
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        pipe.send_text("/dismiss l1 l3-l5\n/dismiss l7\n/dismiss l5-l3\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/dismiss l1 l3-l5\n/dismiss l7\n/dismiss l5-l3\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "Dismissed" in out
@@ -467,26 +454,24 @@ async def test_auto_passive_changes_session_policy_only_audits_and_dispatches_au
             two_done.set()
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=on_finish,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=on_finish,
         )
-        # /auto passive must not revisit existing proposed l1; we approve l1 manually,
-        # and l2 proposed by l1's findings is auto-approved and runs automatically!
-        pipe.send_text("/auto\n/auto passive\n/auto bogus\n/leads proposed\n/approve l1\n")
-        await asyncio.wait_for(two_done.wait(), timeout=5.0)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    # /auto passive must not revisit existing proposed l1; we approve l1 manually,
+    # and l2 proposed by l1's findings is auto-approved and runs automatically!
+    pipe.send_text("/auto\n/auto passive\n/auto bogus\n/leads proposed\n/approve l1\n")
+    await asyncio.wait_for(two_done.wait(), timeout=5.0)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "Auto-approve policy: off" in out
@@ -512,18 +497,16 @@ async def test_auto_passive_changes_session_policy_only_audits_and_dispatches_au
 
     # Opening a fresh session starts back at off.
     console2, buf2 = capture_console()
-    with create_pipe_input() as pipe2:
-        pipe2.send_text("/auto\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe2,
-            prompt_output=DummyOutput(),
-            console=console2,
-        )
+    pipe2 = Script()
+    pipe2.send_text("/auto\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe2.drive(PanelOutput(), console2),
+    )
     assert "Auto-approve policy: off" in buf2.getvalue()
 
 
@@ -540,25 +523,23 @@ async def test_run_creates_approved_lead_proposed_by_analyst_and_validates_input
     finished_event = asyncio.Event()
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=lambda _s, _f: _set_event(finished_event),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=lambda _s, _f: _set_event(finished_event),
         )
-        # Try invalid specialist, wrong entity type (e2 is email), then valid /run.
-        pipe.send_text("/run nope e1\n/run infra-mapper e2\n/run infra-mapper e1\n")
-        await asyncio.wait_for(finished_event.wait(), timeout=5.0)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    # Try invalid specialist, wrong entity type (e2 is email), then valid /run.
+    pipe.send_text("/run nope e1\n/run infra-mapper e2\n/run infra-mapper e1\n")
+    await asyncio.wait_for(finished_event.wait(), timeout=5.0)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "nope" in out
@@ -607,24 +588,22 @@ async def test_jobs_and_cancel_kill_container_return_lead_to_approved_and_audit(
     console, buf = capture_console()
     output = PanelOutput()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=containers,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=containers,
+            transport=dns_transport(),
+            driver=pipe.drive(output, console),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(container_started.wait(), timeout=5.0)
-        await asyncio.wait_for(output.showing("s · subfinder"), timeout=5.0)
-        pipe.send_text("/jobs\n/jobs l1\n/cancel l1\n/jobs\n/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(container_started.wait(), timeout=5.0)
+    await asyncio.wait_for(output.showing("s · subfinder"), timeout=5.0)
+    pipe.send_text("/jobs\n/jobs l1\n/cancel l1\n/jobs\n/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "l1" in out
@@ -663,18 +642,16 @@ async def test_entity_shows_details_relations_and_evidence(tmp_path: Path) -> No
         )
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        pipe.send_text("/entity e1\n/entity e2\n/entity e99\n/entity l1\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/entity e1\n/entity e2\n/entity e99\n/entity l1\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "e1" in out
@@ -695,18 +672,16 @@ async def test_status_help_unknown_suggestions_and_future_milestone_commands(
     project = await setup_project(tmp_path, purpose="Check status and help")
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/status\n/help\n/aprove\n/zzz\n/budget\n/graph\n/report\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/status\n/help\n/aprove\n/zzz\n/budget\n/graph\n/report\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "Check status and help" in out
@@ -764,27 +739,25 @@ async def test_quit_and_ctrl_d_with_running_job_ask_first_and_cancel_on_confirm(
     install_model(monkeypatch, lambda *_: fake)
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        output = PanelOutput()
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=containers,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    output = PanelOutput()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=containers,
+            transport=dns_transport(),
+            driver=pipe.drive(output, console),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(container_started.wait(), timeout=5.0)
-        pipe.send_text("/jobs\n")
-        # /quit with running job -> say 'n' -> still running; then Ctrl-C cancels input only;
-        # then Ctrl-D -> 'y' or Ctrl-D again -> cancels running job and exits!
-        pipe.send_text(f"/quit\nn\n/jobs\npartial input\x03\x04{confirm}")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(container_started.wait(), timeout=5.0)
+    pipe.send_text("/jobs\n")
+    # /quit with running job -> say 'n' -> still running; then Ctrl-C cancels input only;
+    # then Ctrl-D -> 'y' or Ctrl-D again -> cancels running job and exits!
+    pipe.send_text(f"/quit\nn\n/jobs\npartial input\x03\x04{confirm}")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "1 running · 0 queued" in output.text
@@ -875,28 +848,25 @@ async def test_leads_filters_failed_retry_and_chat_seam(
         chats.append(message)
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_chat=capture_chat,
-                on_lead_finished=lambda _s, _f: _set_event(finished),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_chat=capture_chat,
+            on_lead_finished=lambda _s, _f: _set_event(finished),
         )
-        pipe.send_text(
-            "/leads proposed\n/leads open\n/leads bogus\n/jobs l1\n"
-            "what happened to l1?\n/approve l1\n"
-        )
-        await asyncio.wait_for(finished.wait(), timeout=5.0)
-        pipe.send_text("/leads done\n/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text(
+        "/leads proposed\n/leads open\n/leads bogus\n/jobs l1\nwhat happened to l1?\n/approve l1\n"
+    )
+    await asyncio.wait_for(finished.wait(), timeout=5.0)
+    pipe.send_text("/leads done\n/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "No proposed leads." in out
@@ -921,18 +891,16 @@ async def test_history_redacts_configured_secrets(
     project = await setup_project(tmp_path)
     console, _ = capture_console()
 
-    with create_pipe_input() as pipe:
-        pipe.send_text(f"note with {api_key}\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text(f"note with {api_key}\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     history_text = (project / "investigations" / "acme" / ".history").read_text(encoding="utf-8")
     assert api_key not in history_text
@@ -953,18 +921,16 @@ async def test_failing_command_prints_redacted_error_and_keeps_session_alive(
 
     monkeypatch.setattr(Store, "get_entity", broken_get_entity)
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/entity e1\n/status\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/entity e1\n/status\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "error: store exploded with [REDACTED:" in out
@@ -990,23 +956,21 @@ async def test_cancel_on_failed_background_task_keeps_session_alive(
     monkeypatch.setattr(LeadDispatcher, "_run_one", failing_run_one)
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(started.wait(), timeout=5.0)
-        pipe.send_text("/cancel l1\n/status\n/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+    pipe.send_text("/cancel l1\n/status\n/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "Lead l1 failed to finish: cancel handler boom" in out
@@ -1048,31 +1012,29 @@ async def test_shutdown_shields_cancel_all_from_second_cancellation(
     install_model(monkeypatch, lambda *_: fake)
     console, _ = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=containers,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=containers,
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(container_started.wait(), timeout=5.0)
-        # First cancel interrupts the session and enters finally -> cancel_all().
-        session_task.cancel()
-        await asyncio.wait_for(kill_started.wait(), timeout=5.0)
-        # Second cancel during teardown must NOT abort cancel_all() before lead resets.
-        session_task.cancel()
-        await asyncio.sleep(0.02)
-        assert not session_task.done()
-        allow_kill_finish.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(container_started.wait(), timeout=5.0)
+    # First cancel interrupts the session and enters finally -> cancel_all().
+    session_task.cancel()
+    await asyncio.wait_for(kill_started.wait(), timeout=5.0)
+    # Second cancel during teardown must NOT abort cancel_all() before lead resets.
+    session_task.cancel()
+    await asyncio.sleep(0.02)
+    assert not session_task.done()
+    allow_kill_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(session_task, timeout=5.0)
 
     assert len(containers.kills) == 1
     async with await Store.open(project) as store:
@@ -1125,24 +1087,22 @@ async def test_completions_refresh_after_background_lead_and_redact_metadata(
         finished_event.set()
 
     console, _ = capture_console()
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=on_finish,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=on_finish,
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(finished_event.wait(), timeout=5.0)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(finished_event.wait(), timeout=5.0)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     texts = {text for text, _meta in captured_completions}
     # Newly proposed lead l2 and newly discovered entity e3 are in completions before next Enter.
@@ -1172,25 +1132,23 @@ async def test_failed_background_task_is_reported_redacted_in_session(
         raise RuntimeError(f"report hook failed with {api_key}")
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=exploding_on_finish,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=exploding_on_finish,
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(callback_failed.wait(), timeout=5.0)
-        await asyncio.sleep(0.05)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(callback_failed.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "⎿ Lead l1 failed to finish: report hook failed with [REDACTED:" in out
@@ -1211,18 +1169,16 @@ async def test_entity_loads_all_data_before_printing_so_background_output_never_
 
     monkeypatch.setattr(Store, "evidence_for", slow_evidence_for)
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/entity e1\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/entity e1\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     bg_pos = out.index("BG_MARKER")
@@ -1257,18 +1213,16 @@ async def test_auto_keeps_previous_policy_when_audit_write_fails(
     monkeypatch.setattr(Transaction, "append_audit", failing_audit)
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/auto passive\n/auto\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=fixture_registry(),
-            containers=FakeContainerCli(),
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/auto passive\n/auto\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=fixture_registry(),
+        containers=FakeContainerCli(),
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "error: audit disk full" in out
@@ -1302,27 +1256,25 @@ async def test_dismiss_does_not_kill_lead_that_is_running(
     install_model(monkeypatch, lambda *_: fake)
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=containers,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=containers,
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(container_started.wait(), timeout=5.0)
-        # /dismiss on a running lead must refuse without killing the container.
-        pipe.send_text("/dismiss l1\n")
-        await asyncio.sleep(0.05)
-        assert containers.kills == []
-        pipe.send_text("/quit\ny\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(container_started.wait(), timeout=5.0)
+    # /dismiss on a running lead must refuse without killing the container.
+    pipe.send_text("/dismiss l1\n")
+    await asyncio.sleep(0.05)
+    assert containers.kills == []
+    pipe.send_text("/quit\ny\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     out = buf.getvalue()
     assert "l1: cannot dismiss (currently running) (use /cancel first)" in out
@@ -1387,33 +1339,31 @@ async def test_report_holds_proposal_when_policy_changes_and_updates_brief(
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else specialist)
     console, buf = capture_console()
     output = PanelOutput()
-    with create_pipe_input() as pipe:
-        pipe.send_text("/auto passive\n/approve l1\n")
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    pipe.send_text("/auto passive\n/approve l1\n")
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            driver=pipe.drive(output, console),
         )
-        try:
-            async with asyncio.timeout(3):
-                await started.wait()
-                await output.showing("Reporting on l1…")
-                assert "esc to interrupt" not in output.screen()
-                pipe.send_text("/auto on\n")
-                while "Auto-approve policy set to on" not in buf.getvalue():
-                    await asyncio.sleep(0.01)
-                release.set()
-                while "Mapping complete." not in buf.getvalue():
-                    await asyncio.sleep(0.01)
-        finally:
-            pipe.send_text("/quit\ny\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+            await output.showing("Reporting on l1…")
+            assert "esc to interrupt" not in output.screen()
+            pipe.send_text("/auto on\n")
+            while "Auto-approve policy set to on" not in buf.getvalue():
+                await asyncio.sleep(0.01)
+            release.set()
+            while "Mapping complete." not in buf.getvalue():
+                await asyncio.sleep(0.01)
+    finally:
+        pipe.send_text("/quit\ny\n")
+        await asyncio.wait_for(task, 5)
     assert "Proposed l2 (infra-mapper): Double check." in buf.getvalue()
     async with await Store.open(project) as store:
         assert (await store.get_lead(VanteId.parse("l2"))).state is LeadState.PROPOSED
@@ -1428,28 +1378,26 @@ async def scripted_session(
     capture: tuple[Console, io.StringIO] | None = None,
 ) -> str:
     console, buf = capture or capture_console()
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output or DummyOutput(),
-                console=console,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output or PanelOutput(), console),
         )
-        try:
-            async with asyncio.timeout(5):
-                pipe.send_text(lines)
-                for marker, reply in steps:
-                    while marker not in buf.getvalue():
-                        await asyncio.sleep(0.01)
-                    pipe.send_text(reply)
-        finally:
-            pipe.send_text("/quit\ny\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            pipe.send_text(lines)
+            for marker, reply in steps:
+                while marker not in buf.getvalue():
+                    await asyncio.sleep(0.01)
+                pipe.send_text(reply)
+    finally:
+        pipe.send_text("/quit\ny\n")
+        await asyncio.wait_for(task, 5)
     return buf.getvalue()
 
 
@@ -1539,33 +1487,31 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
     agent = ChatModel(script=["Report delivered.", "Updated brief."])
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else specialist)
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/approve l1\nQuestion\nFollow up\n")
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-                on_lead_finished=lambda *_: _set_event(finished),
-            )
+    pipe = Script()
+    pipe.send_text("/approve l1\nQuestion\nFollow up\n")
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, console),
+            on_lead_finished=lambda *_: _set_event(finished),
         )
-        try:
-            async with asyncio.timeout(5):
-                await finished.wait()
-                await output.showing("0 running · 0 queued")
-                assert "Thinking…" in output.screen()
-                assert "⎿ l1" not in output.screen()
-                assert "Lead l1" not in buf.getvalue()
-                release.set()
-                while buf.getvalue().count("Worked for") < 4:
-                    await asyncio.sleep(0.01)
-        finally:
-            pipe.send_text("/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            await finished.wait()
+            await output.showing("0 running · 0 queued")
+            assert "Thinking…" in output.screen()
+            assert "⎿ l1" not in output.screen()
+            assert "Lead l1" not in buf.getvalue()
+            release.set()
+            while buf.getvalue().count("Worked for") < 4:
+                await asyncio.sleep(0.01)
+    finally:
+        pipe.send_text("/quit\n")
+        await asyncio.wait_for(task, 5)
     out = buf.getvalue()
     assert "Chat complete.\n⎿ Lead l1 (infra-mapper) done.\n" in out
     assert out.index("Chat complete.") < out.index("Report delivered.")
@@ -1583,6 +1529,7 @@ async def test_ctrl_c_discards_only_chat_keeps_history_and_proposal(
 ) -> None:
     project = await setup_project(tmp_path)
 
+    interrupt = asyncio.Event()
     interrupted = False
 
     class InterruptingModel(ScriptedChatModel):
@@ -1591,7 +1538,7 @@ async def test_ctrl_c_discards_only_chat_keeps_history_and_proposal(
             nonlocal interrupted
             if len(self.calls) == 2 and not interrupted:
                 interrupted = True
-                signal.raise_signal(signal.SIGINT)
+                interrupt.set()
                 await asyncio.sleep(0.1)
             return await super()._agenerate(*args, **kwargs)
 
@@ -1621,18 +1568,31 @@ async def test_ctrl_c_discards_only_chat_keeps_history_and_proposal(
 
     specialist = WaitingSpecialist(script=[])
     install_model(monkeypatch, lambda role, *_: model if role is ModelRole.LEAD else specialist)
-    previous = signal.signal(signal.SIGINT, lambda *_: None)
-    try:
-        policy = "/auto passive\n" if passive else ""
-        out = await scripted_session(
-            project,
-            policy + "First\nDiscard this\n",
-            ("Chat turn discarded.", "/jobs\nTry again\n"),
-            ("Next answer.", ""),
+    policy = "/auto passive\n" if passive else ""
+    console, buf = capture_console()
+    pipe = Script()
+    async with asyncio.timeout(6):
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                driver=pipe.drive(PanelOutput(), console),
+            )
         )
-        assert "No jobs running." in out
-    finally:
-        signal.signal(signal.SIGINT, previous)
+        pipe.send_text(policy + "First\nDiscard this\n")
+        await interrupt.wait()
+        pipe.send_text("\x03")
+        while "Chat turn discarded." not in buf.getvalue():
+            await asyncio.sleep(0.01)
+        pipe.send_text("/jobs\nTry again\n")
+        while "Next answer." not in buf.getvalue():
+            await asyncio.sleep(0.01)
+        pipe.send_text("/quit\ny\n")
+        await task
+    out = buf.getvalue()
+    assert "No jobs running." in out
     assert "discarded" in out.lower()
     assert "Next answer." in out
     messages = [m.content for m in model.calls[-1].messages]
@@ -1672,37 +1632,35 @@ async def test_quit_during_report_commit_still_shows_committed_summary(
     install_model(monkeypatch, model_for)
     console, buf = capture_console()
     write = Store.write
-    with create_pipe_input() as pipe:
+    pipe = Script()
 
-        @asynccontextmanager
-        async def delayed_commit_return(store: Store) -> AsyncGenerator[Transaction]:
-            async with write(store) as tx:
-                yield tx
-            if (await store.get_investigation("acme")).brief == "Updated brief.":
-                # The commit has landed but its caller has not regained control.
-                pipe.send_text("/quit\n")
-                assert report_task is not None
-                while not report_task.cancelling():
-                    await asyncio.sleep(0)
+    @asynccontextmanager
+    async def delayed_commit_return(store: Store) -> AsyncGenerator[Transaction]:
+        async with write(store) as tx:
+            yield tx
+        if (await store.get_investigation("acme")).brief == "Updated brief.":
+            # The commit has landed but its caller has not regained control.
+            pipe.send_text("/quit\n")
+            assert report_task is not None
+            while not report_task.cancelling():
+                await asyncio.sleep(0)
 
-        monkeypatch.setattr(Store, "write", delayed_commit_return)
-        pipe.send_text("/approve l1\n")
-        async with asyncio.timeout(5):
-            await run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-            )
+    monkeypatch.setattr(Store, "write", delayed_commit_return)
+    pipe.send_text("/approve l1\n")
+    async with asyncio.timeout(5):
+        await run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(PanelOutput(), console),
+        )
     async with await Store.open(project) as store:
         assert (await store.get_lead(VanteId.parse("l1"))).reported_at is not None
     assert buf.getvalue().splitlines().count("● Mapping complete.") == 1
 
 
-class PullAnswer(DummyOutput):
+class PullAnswer(PanelOutput):
     """Send one answer on the event loop after the question has been rendered."""
 
     def __init__(self, send: Callable[[str], None], answer: str, *, stray_enter: bool = False):
@@ -1722,7 +1680,7 @@ class PullAnswer(DummyOutput):
             self.stray_enter = False
         if "[Y/n]" in self.text:
             self.answered = True
-            asyncio.get_running_loop().call_soon(self.send, self.answer + "\n")
+            self.after_paint = lambda: self.send(self.answer + "\n")
 
 
 @pytest.mark.parametrize("answer", ["yes", "no", ""])
@@ -1763,37 +1721,35 @@ async def test_auto_approved_lead_asks_before_pulling_and_runs_without_recording
     agent = ScriptedChatModel(script=["Mapped.", "First brief.", "Done.", "Updated brief."])
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else next(models))
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
+    pipe = Script()
 
-        def answer_after_prompt(data: str) -> None:
-            assert not cli.pulls
-            pipe.send_text(data)
+    def answer_after_prompt(data: str) -> None:
+        assert not cli.pulls
+        pipe.send_text(data)
 
-        output = PullAnswer(answer_after_prompt, answer)
-        states: list[tuple[str, ...]] = []
+    output = PullAnswer(answer_after_prompt, answer)
+    states: list[tuple[str, ...]] = []
 
-        async def done(session: Any, result: Any) -> None:
-            caps = next(c for c in session.capabilities if c.specialist.name == "infra-mapper")
-            states.append(tuple(a.name for a in caps.proposing_allowlist))
-            if answer == "no" and len(states) == 1:
-                cli.missing_images.clear()  # vante tools pull in another terminal
-                pipe.send_text("/run infra-mapper e1\n")
-                return
-            pipe.send_text("/quit\n")
+    async def done(session: Any, result: Any) -> None:
+        caps = next(c for c in session.capabilities if c.specialist.name == "infra-mapper")
+        states.append(tuple(a.name for a in caps.proposing_allowlist))
+        if answer == "no" and len(states) == 1:
+            cli.missing_images.clear()  # vante tools pull in another terminal
+            pipe.send_text("/run infra-mapper e1\n")
+            return
+        pipe.send_text("/quit\n")
 
-        await asyncio.wait_for(
-            run_session(
-                project,
-                "acme",
-                registry=registry,
-                containers=cli,
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-                on_lead_finished=done,
-            ),
-            timeout=5,
-        )
+    await asyncio.wait_for(
+        run_session(
+            project,
+            "acme",
+            registry=registry,
+            containers=cli,
+            driver=pipe.drive(output, console),
+            on_lead_finished=done,
+        ),
+        timeout=5,
+    )
     assert "subfinder's image isn't pulled (≈34.5 MB). Pull it now? [Y/n]" in output.text
     if answer == "no":
         assert states == [("dns",), ("dns", "subfinder")]
@@ -1824,38 +1780,36 @@ async def test_extra_enter_after_quit_confirmation_cannot_consent_to_pull(
     cli = FakeContainerCli(missing_images={SUBFINDER_IMAGE})
     project = await setup_project(tmp_path, containers=cli)
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
+    pipe = Script()
 
-        class QuitThenPull(PullAnswer):
-            @override
-            def write(self, data: str) -> None:
-                before = self.text
-                super().write(data)
-                if "[y/N]" in self.text and "[y/N]" not in before:
-                    pipe.send_text("n\n" if during_render else "n\n\n")
+    class QuitThenPull(PullAnswer):
+        @override
+        def write(self, data: str) -> None:
+            before = self.text
+            super().write(data)
+            if "[y/N]" in self.text and "[y/N]" not in before:
+                pipe.send_text("n\n" if during_render else "n\n\n")
 
-        output = QuitThenPull(pipe.send_text, "n", stray_enter=during_render)
+    output = QuitThenPull(pipe.send_text, "n", stray_enter=during_render)
 
-        async def start(session: Any, text: str) -> None:
-            await session.dispatch_command("/approve l1")
-            await session.dispatch_command("/quit")
-            await session.dispatcher.drain()
-            pipe.send_text("/quit\n")
+    async def start(session: Any, text: str) -> None:
+        await session.dispatch_command("/approve l1")
+        await session.dispatch_command("/quit")
+        await session.dispatcher.drain()
+        pipe.send_text("/quit\n")
 
-        pipe.send_text("start\n")
-        await asyncio.wait_for(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=cli,
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-                on_chat=start,
-            ),
-            timeout=5,
-        )
+    pipe.send_text("start\n")
+    await asyncio.wait_for(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=cli,
+            driver=pipe.drive(output, console),
+            on_chat=start,
+        ),
+        timeout=5,
+    )
 
     assert "Staying in session." in buf.getvalue()
     assert output.answered
@@ -1889,31 +1843,29 @@ async def test_run_rechecks_a_declined_specialists_only_image_after_external_pul
         ),
     )
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
+    pipe = Script()
 
-        async def run_twice(session: Any, text: str) -> None:
-            await session.dispatch_command("/approve l1")
-            await session.dispatcher.drain()
-            cli.missing_images.clear()
-            await session.dispatch_command("/run infra-mapper e1")
-            await session.dispatcher.drain()
-            pipe.send_text("/quit\n")
+    async def run_twice(session: Any, text: str) -> None:
+        await session.dispatch_command("/approve l1")
+        await session.dispatcher.drain()
+        cli.missing_images.clear()
+        await session.dispatch_command("/run infra-mapper e1")
+        await session.dispatcher.drain()
+        pipe.send_text("/quit\n")
 
-        pipe.send_text("start\n")
-        await asyncio.wait_for(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=cli,
-                specialists={specialist.name: specialist},
-                prompt_input=pipe,
-                prompt_output=PullAnswer(pipe.send_text, "n"),
-                console=console,
-                on_chat=run_twice,
-            ),
-            timeout=5,
-        )
+    pipe.send_text("start\n")
+    await asyncio.wait_for(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=cli,
+            specialists={specialist.name: specialist},
+            driver=pipe.drive(PullAnswer(pipe.send_text, "n"), console),
+            on_chat=run_twice,
+        ),
+        timeout=5,
+    )
 
     assert "vante tools pull subfinder" in buf.getvalue()
     assert "⎿ Lead l2 (infra-mapper) done · 1 proposal" in buf.getvalue()
@@ -1956,27 +1908,25 @@ async def test_pull_question_waits_for_streamed_chat_to_finish(
     install_model(monkeypatch, lambda role, *_: agent if role is ModelRole.LEAD else specialist)
     console, buf = capture_console()
     at_question: list[str] = []
-    with create_pipe_input() as pipe:
+    pipe = Script()
 
-        def decline(data: str) -> None:
-            at_question.append(buf.getvalue())
-            pipe.send_text(data)
+    def decline(data: str) -> None:
+        at_question.append(buf.getvalue())
+        pipe.send_text(data)
 
-        async def done(*_: Any) -> None:
-            pipe.send_text("/quit\n")
+    async def done(*_: Any) -> None:
+        pipe.send_text("/quit\n")
 
-        pipe.send_text("/approve l1\nQuestion\n")
-        async with asyncio.timeout(5):
-            await run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=cli,
-                prompt_input=pipe,
-                prompt_output=PullAnswer(decline, "n"),
-                console=console,
-                on_lead_finished=done,
-            )
+    pipe.send_text("/approve l1\nQuestion\n")
+    async with asyncio.timeout(5):
+        await run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=cli,
+            driver=pipe.drive(PullAnswer(decline, "n"), console),
+            on_lead_finished=done,
+        )
     assert len(at_question) == 1
     assert "● First second." in at_question[0].splitlines()
     assert not cli.pulls
@@ -1992,37 +1942,35 @@ async def test_question_mark_on_empty_input_shows_shortcuts_until_the_next_key(
     async def record(session: Any, text: str) -> None:
         messages.append(text)
 
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=capture_console()[0],
-                on_chat=record,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, capture_console()[0]),
+            on_chat=record,
         )
-        try:
-            async with asyncio.timeout(4):
-                mark = await output.drawn("? for shortcuts")
-                pipe.send_text("?")
-                mark = await output.drawn("ctrl+d to quit", after=mark)
-                pipe.send_text("\x1b")
-                mark = await output.drawn("? for shortcuts", after=mark)
-                pipe.send_text("?")
-                mark = await output.drawn("ctrl+d to quit", after=mark)
-                pipe.send_text("?")
-                mark = await output.drawn("? for shortcuts", after=mark)
-                pipe.send_text("?")
-                mark = await output.drawn("ctrl+d to quit", after=mark)
-                pipe.send_text("w")
-                await output.drawn("? for shortcuts", after=mark)
-        finally:
-            pipe.send_text("hy?\n/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(4):
+            mark = await output.drawn("? for shortcuts")
+            pipe.send_text("?")
+            mark = await output.drawn("ctrl+d to quit", after=mark)
+            pipe.send_text("\x1b")
+            mark = await output.drawn("? for shortcuts", after=mark)
+            pipe.send_text("?")
+            mark = await output.drawn("ctrl+d to quit", after=mark)
+            pipe.send_text("?")
+            mark = await output.drawn("? for shortcuts", after=mark)
+            pipe.send_text("?")
+            mark = await output.drawn("ctrl+d to quit", after=mark)
+            pipe.send_text("w")
+            await output.drawn("? for shortcuts", after=mark)
+    finally:
+        pipe.send_text("hy?\n/quit\n")
+        await asyncio.wait_for(task, 5)
     assert messages == ["why?"]
 
 
@@ -2045,28 +1993,26 @@ async def test_footer_counts_a_finished_job_as_neither_running_nor_queued(
     finished = asyncio.Event()
     output = PanelOutput()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=capture_console()[0],
-                on_lead_finished=lambda _s, _f: _set_event(finished),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, capture_console()[0]),
+            on_lead_finished=lambda _s, _f: _set_event(finished),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(output.showing("1 running · 0 queued"), timeout=5.0)
-        assert "⎿ l1 infra-mapper · example.com" in output.screen()
-        gate.set()
-        await asyncio.wait_for(finished.wait(), timeout=5.0)
-        await asyncio.wait_for(output.showing("0 running · 0 queued · 0 proposed leads"), 5)
-        screen = output.screen()
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(output.showing("1 running · 0 queued"), timeout=5.0)
+    assert "⎿ l1 infra-mapper · example.com" in output.screen()
+    gate.set()
+    await asyncio.wait_for(finished.wait(), timeout=5.0)
+    await asyncio.wait_for(output.showing("0 running · 0 queued · 0 proposed leads"), 5)
+    screen = output.screen()
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     assert "⎿ l1" not in screen
 
@@ -2113,38 +2059,35 @@ async def test_live_commands_and_queued_chat_preserve_draft(
         await release.wait()
 
     async with asyncio.timeout(5):
-        with create_pipe_input() as pipe:
-            task = asyncio.create_task(
-                run_session(
-                    project,
-                    "acme",
-                    registry=fixture_registry(),
-                    containers=FakeContainerCli(),
-                    prompt_input=pipe,
-                    prompt_output=output,
-                    console=console,
-                    on_chat=chat,
-                )
+        pipe = Script()
+        task = asyncio.create_task(
+            run_session(
+                project,
+                "acme",
+                registry=fixture_registry(),
+                containers=FakeContainerCli(),
+                driver=pipe.drive(output, console),
+                on_chat=chat,
             )
-            try:
-                pipe.send_text("first\n")
-                await output.showing("Thinking…")
-                pipe.send_text("second sensitive-key\nthird\n/jobs\ndraft")
-                await output.showing("queued: second [REDACTED:")
-                await output.showing("❯ draft")
-                assert "sensitive-key" not in output.screen()
-                assert "No jobs running." in buf.getvalue()
-                assert messages == ["first"]
-                release.set()
-                while buf.getvalue().count("Worked for") < 3:
-                    await asyncio.sleep(0.01)
-                assert messages == ["first", "second sensitive-key", "third"]
-                await output.showing("❯ draft")
-                assert not output.colours
-            finally:
-                release.set()
-                pipe.send_text("\x03/quit\n")
-                await task
+        )
+        try:
+            pipe.send_text("first\n")
+            await output.showing("Thinking…")
+            pipe.send_text("second sensitive-key\nthird\n/jobs\ndraft")
+            await output.showing("queued: second [REDACTED:")
+            await output.showing("❯ draft")
+            assert "sensitive-key" not in output.screen()
+            assert "No jobs running." in buf.getvalue()
+            assert messages == ["first"]
+            release.set()
+            while buf.getvalue().count("Worked for") < 3:
+                await asyncio.sleep(0.01)
+            assert messages == ["first", "second sensitive-key", "third"]
+            await output.showing("❯ draft")
+        finally:
+            release.set()
+            pipe.send_text("\x03/quit\n")
+            await task
 
 
 @pytest.mark.parametrize("interrupt", ["\x1b", "\x03"], ids=["esc", "ctrl-c"])
@@ -2168,32 +2111,30 @@ async def test_interrupt_chat_with_queued_followup(
 
     model = BlockOnce(script=["Kept."])
     install_model(monkeypatch, lambda *_: model)
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, console),
         )
-        try:
-            async with asyncio.timeout(5):
-                pipe.send_text("discard me\n")
-                await started.wait()
-                pipe.send_text("keep me\n/jobs\ndraft\x1b")
-                await output.showing("Thinking… 1s")
-                assert "❯ draft" in output.screen()
-                assert "No jobs running." in buf.getvalue()
-                pipe.send_text("\x15" + interrupt)
-                while "Worked for" not in buf.getvalue():
-                    await asyncio.sleep(0.01)
-        finally:
-            pipe.send_text("/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            pipe.send_text("discard me\n")
+            await started.wait()
+            pipe.send_text("keep me\n/jobs\ndraft\x1b")
+            await output.showing("Thinking… 1s")
+            assert "❯ draft" in output.screen()
+            assert "No jobs running." in buf.getvalue()
+            pipe.send_text("\x15" + interrupt)
+            while "Worked for" not in buf.getvalue():
+                await asyncio.sleep(0.01)
+    finally:
+        pipe.send_text("/quit\n")
+        await asyncio.wait_for(task, 5)
     assert "Kept." in buf.getvalue()
     assert buf.getvalue().count("Chat turn discarded.") == 1
     assert buf.getvalue().count("Worked for") == 1
@@ -2214,32 +2155,30 @@ async def test_quit_cancels_chat_and_drops_unsent_messages(tmp_path: Path) -> No
         finally:
             stopped.set()
 
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-                on_chat=chat,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, console),
+            on_chat=chat,
         )
-        try:
-            pipe.send_text("first\nsecond\n")
-            await asyncio.wait_for(output.showing("queued: second"), 5)
-        finally:
-            pipe.send_text("/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        pipe.send_text("first\nsecond\n")
+        await asyncio.wait_for(output.showing("queued: second"), 5)
+    finally:
+        pipe.send_text("/quit\n")
+        await asyncio.wait_for(task, 5)
     assert stopped.is_set()
     assert messages == ["first"]
     assert "Worked for" not in buf.getvalue()
 
 
 @pytest.mark.parametrize("no_color", ["", "1"])
-async def test_analyst_band_fills_terminal_and_redacts_input(
+async def test_analyst_message_redacts_input_and_reply_uses_accent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_color: str
 ) -> None:
     monkeypatch.setenv("NO_COLOR", no_color)
@@ -2263,8 +2202,6 @@ async def test_analyst_band_fills_terminal_and_redacts_input(
     else:
         assert "35m" not in heading
         assert "36m" in heading
-        assert "\x1b[100m" in line
-        assert Text.from_ansi(line).cell_len == console.width
 
 
 async def test_reply_appends_complete_markdown_blocks_once_after_redaction(
@@ -2285,6 +2222,9 @@ async def test_reply_appends_complete_markdown_blocks_once_after_redaction(
                 "\n```text\nliteral **stars**\n\nmore sensitive-",
             ):
                 yield ChatGenerationChunk(message=AIMessageChunk(content=chunk))
+            async with asyncio.timeout(2):
+                while "First block" not in buf.getvalue():
+                    await asyncio.sleep(0.01)
             midway.append(buf.getvalue())
             yield ChatGenerationChunk(message=AIMessageChunk(content="key\n```\n\n**Done**"))
 
@@ -2328,37 +2268,35 @@ async def test_thinking_lives_only_in_panel(
             yield ChatGenerationChunk(message=AIMessageChunk(content="**Answer**"))
 
     install_model(monkeypatch, lambda *_: ThinkingModel(script=[]))
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(),
-                prompt_input=pipe,
-                prompt_output=output,
-                console=console,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, console),
         )
-        try:
-            async with asyncio.timeout(5):
-                pipe.send_text("Question\n")
-                await output.showing("temporary notes")
-                if end == "interrupt":
-                    pipe.send_text("\x03")
-                else:
-                    release.set()
-                marker = {
-                    "answer": "● Answer",
-                    "error": "model failed",
-                    "interrupt": "Chat turn discarded",
-                }[end]
-                while marker not in buf.getvalue() or "temporary notes" in output.screen():
-                    await asyncio.sleep(0.01)
-        finally:
-            release.set()
-            pipe.send_text("/quit\n")
-            await asyncio.wait_for(task, 5)
+    )
+    try:
+        async with asyncio.timeout(5):
+            pipe.send_text("Question\n")
+            await output.showing("temporary notes")
+            if end == "interrupt":
+                pipe.send_text("\x03")
+            else:
+                release.set()
+            marker = {
+                "answer": "● Answer",
+                "error": "model failed",
+                "interrupt": "Chat turn discarded",
+            }[end]
+            while marker not in buf.getvalue() or "temporary notes" in output.screen():
+                await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        pipe.send_text("/quit\n")
+        await asyncio.wait_for(task, 5)
     assert "temporary notes" not in buf.getvalue()
     assert buf.getvalue().count("✻ Thought for") == 1
 
@@ -2385,18 +2323,16 @@ async def test_a_passive_investigation_refuses_active_work_and_on_leaves_the_bac
     toml_before = (project / INVESTIGATIONS_DIR / "acme" / "vante.toml").read_text()
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        pipe.send_text("/auto on\n/approve l1\n/run infra-mapper e1\n/leads\n/status\n/quit\n")
-        await run_session(
-            project,
-            "acme",
-            registry=active_subfinder_registry(tmp_path),
-            containers=containers,
-            transport=dns_transport(),
-            prompt_input=pipe,
-            prompt_output=DummyOutput(),
-            console=console,
-        )
+    pipe = Script()
+    pipe.send_text("/auto on\n/approve l1\n/run infra-mapper e1\n/leads\n/status\n/quit\n")
+    await run_session(
+        project,
+        "acme",
+        registry=active_subfinder_registry(tmp_path),
+        containers=containers,
+        transport=dns_transport(),
+        driver=pipe.drive(PanelOutput(), console),
+    )
 
     out = buf.getvalue()
     assert "Auto-approve policy set to on" in out
@@ -2432,27 +2368,25 @@ async def test_a_widened_lead_needs_a_fresh_approval_in_an_active_investigation(
     finished = asyncio.Event()
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=active_subfinder_registry(tmp_path),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=lambda _s, _f: _set_event(finished),
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=active_subfinder_registry(tmp_path),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=lambda _s, _f: _set_event(finished),
         )
-        pipe.send_text("/approve l1\n")
-        await asyncio.sleep(0.2)
-        assert fake.calls == []
-        pipe.send_text("/approve l1\n")
-        await asyncio.wait_for(finished.wait(), timeout=5.0)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    pipe.send_text("/approve l1\n")
+    await asyncio.sleep(0.2)
+    assert fake.calls == []
+    pipe.send_text("/approve l1\n")
+    await asyncio.wait_for(finished.wait(), timeout=5.0)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     assert "l1: specialist 'infra-mapper' widened from passive to active" in buf.getvalue()
     async with await Store.open(project) as store:
@@ -2478,25 +2412,23 @@ async def test_resuming_holds_an_approved_lead_whose_scope_changed_without_any_c
     containers = FakeContainerCli(stdout=FOUND_WWW)
     console, buf = capture_console()
 
-    with create_pipe_input() as pipe:
-        session_task = asyncio.create_task(
-            run_session(
-                project,
-                "acme",
-                registry=active_subfinder_registry(tmp_path),
-                containers=containers,
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-            )
+    pipe = Script()
+    session_task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=active_subfinder_registry(tmp_path),
+            containers=containers,
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
         )
-        for _ in range(100):
-            if "held for review" in buf.getvalue():
-                break
-            await asyncio.sleep(0.02)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(session_task, timeout=5.0)
+    )
+    for _ in range(100):
+        if "held for review" in buf.getvalue():
+            break
+        await asyncio.sleep(0.02)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(session_task, timeout=5.0)
 
     assert "Lead l1 held for review: specialist 'infra-mapper' widened" in buf.getvalue()
     assert model.calls == []
@@ -2522,27 +2454,25 @@ async def test_seed_adds_a_fact_once_per_investigation_under_the_session_policy(
         finished.set()
 
     console, buf = capture_console()
-    with create_pipe_input() as pipe:
-        task = asyncio.create_task(
-            run_session(
-                project,
-                "beta",
-                registry=fixture_registry(),
-                containers=FakeContainerCli(stdout=FOUND_WWW),
-                transport=dns_transport(),
-                prompt_input=pipe,
-                prompt_output=DummyOutput(),
-                console=console,
-                on_lead_finished=on_finish,
-            )
+    pipe = Script()
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "beta",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+            driver=pipe.drive(PanelOutput(), console),
+            on_lead_finished=on_finish,
         )
-        pipe.send_text(
-            "/seed e1\n/seed e1\n/seed domain:EXAMPLE.com\n/seed c1\n/seed v1\n/seed\n"
-            "/seed person:Jane Doe\n/auto passive\n/seed domain:example.org\n"
-        )
-        await asyncio.wait_for(finished.wait(), timeout=5.0)
-        pipe.send_text("/quit\n")
-        await asyncio.wait_for(task, timeout=5.0)
+    )
+    pipe.send_text(
+        "/seed e1\n/seed e1\n/seed domain:EXAMPLE.com\n/seed c1\n/seed v1\n/seed\n"
+        "/seed person:Jane Doe\n/auto passive\n/seed domain:example.org\n"
+    )
+    await asyncio.wait_for(finished.wait(), timeout=5.0)
+    pipe.send_text("/quit\n")
+    await asyncio.wait_for(task, timeout=5.0)
 
     out = buf.getvalue()
     assert "Seeded e1 (domain: example.com)." in out

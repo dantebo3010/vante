@@ -1,18 +1,16 @@
-"""Append-only rendering for the session transcript.
-
-The session writes every transcript entry through `Transcript`, so a front end only has to
-supply another implementation. `ConsoleTranscript` prints to a Rich `Console` above the bottom
-panel. Callers redact text before it reaches the transcript.
-"""
+"""Append-only session transcript. Callers redact text before showing it."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
-from rich.console import Console, Group, RenderableType
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.markdown import Markdown
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
+from textual.containers import VerticalScroll
+from textual.widgets import Static
 
 _ACCENT = Style(color="cyan")
 
@@ -42,11 +40,6 @@ def _logo() -> Text:
 class Transcript(Protocol):
     """The session's append-only transcript, one method per kind of entry."""
 
-    @property
-    def width(self) -> int:
-        """Columns available to one line of the transcript."""
-        ...
-
     def header(self, banner: RenderableType) -> None:
         """Open the transcript with the session banner."""
         ...
@@ -72,35 +65,32 @@ class Transcript(Protocol):
         ...
 
 
-class ConsoleTranscript:
-    """Prints the transcript to a Rich `Console`, which shows it above the bottom panel."""
+@dataclass(frozen=True)
+class ClaimNotice:
+    """Preserve the claim ID and fit the redacted summary on one row at any width."""
 
-    def __init__(self, console: Console) -> None:
-        self.console = console
+    claim_id: str
+    summary: str
 
-    @property
-    def width(self) -> int:
-        return self.console.width
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        prefix = f"  Proposed {self.claim_id} for review"
+        if options.max_width <= len(prefix):
+            prefix = self.claim_id
+        line = Text(f"{prefix}: {self.summary}")
+        line.truncate(options.max_width, overflow="ellipsis")
+        yield line
 
-    def header(self, banner: RenderableType) -> None:
-        self.console.print(banner)
 
-    def analyst_message(self, message: Text, *, command: bool) -> None:
-        """Shade the full width of each wrapped row on colour terminals."""
-        console = self.console
-        console.line()
-        line = Text("› ") + message
-        if console.color_system is not None and not console.no_color:
-            console.print(line, justify="left", style="on bright_black")
-        else:
-            console.print(line)
-        if not command:
-            console.line()
+@dataclass
+class ReplyBlock:
+    """Keep Markdown as source so Rich lays it out again at each new width."""
 
-    def reply_block(self, block: Markdown, *, first: bool) -> bool:
-        """Append Markdown with a hanging indent and one marker per reply."""
-        console = self.console
-        options = console.options.update(width=max(1, console.width - 2))
+    block: Markdown
+    first: bool
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        block, first = self.block, self.first
+        options = options.update(width=max(1, options.max_width - 2))
         output = Text()
         for segments in console.render_lines(block, options, pad=False):
             line = Text()
@@ -116,18 +106,37 @@ class ConsoleTranscript:
                 output.append("\n")
             output.append("● " if first and not output else "  ", style=_ACCENT)
             output.append(line)
-        if not output:
+        if output:
+            if not first:
+                yield Text("  ")
+            yield output
+
+
+class TranscriptView(VerticalScroll, can_focus=False):
+    """One reflowable widget per entry, anchored until the analyst scrolls up."""
+
+    def on_mount(self) -> None:
+        self.anchor()
+
+    def header(self, banner: RenderableType) -> None:
+        self.mount(Static(banner, markup=False))
+
+    def analyst_message(self, message: Text, *, command: bool) -> None:
+        entry = Static(Text("› ") + message, classes="analyst")
+        entry.styles.margin = (1, 0, 0 if command else 1, 0)
+        self.mount(entry)
+
+    def reply_block(self, block: Markdown, *, first: bool) -> bool:
+        if not block.parsed:
             return False
-        if not first:
-            console.print("  ")
-        console.print(output)
+        self.mount(Static(ReplyBlock(block, first)))
         return True
 
     def notice(self, line: RenderableType) -> None:
-        self.console.print(line)
+        self.mount(Static(line, markup=False))
 
     def command_output(self, renderable: RenderableType) -> None:
-        self.console.print(renderable)
+        self.mount(Static(renderable, markup=False))
 
 
 def session_header(
