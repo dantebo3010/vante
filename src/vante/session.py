@@ -48,13 +48,34 @@ from vante.agents import (
     ReportTurnResult,
     chat_turn,
     finish_shielded,
+    has_pending_reports,
+    investigation_thread_id,
+    is_rejected_request,
     observe_thinking,
     observe_tokens,
     open_checkpointer,
     report_turn,
 )
+from vante.approvals import (
+    LEAD_AGENT,
+    ApprovalError,
+    Clearance,
+    ProviderGate,
+    ProviderNotApproved,
+    ProviderUse,
+    describe_use,
+    provider_use,
+    trusted_providers,
+)
 from vante.blackboard import FinishedLead
-from vante.config import AutoApprovePolicy, Config, load_config, setting_source
+from vante.config import (
+    AutoApprovePolicy,
+    Config,
+    ModelRole,
+    load_config,
+    parse_model_reference,
+    setting_source,
+)
 from vante.container_runner import ContainerCli, DockerCli
 from vante.export import format_timestamp
 from vante.panel import BottomPanel
@@ -65,6 +86,7 @@ from vante.project import (
     choose_investigation,
     project_lock,
 )
+from vante.providers import ModelInUse, model_route, models_in_use, remote_when_mixed
 from vante.redaction import process_redactor, sync_redactor
 from vante.schema import IdKind, VanteId
 from vante.specialists import (
@@ -84,6 +106,7 @@ from vante.store import (
     Store,
     StoredEntity,
     UnknownIdError,
+    UsageRecord,
 )
 from vante.tools import format_size
 from vante.transcript import Reply, analyst_message, reply_block
@@ -126,7 +149,11 @@ _COMMAND_HELP: tuple[tuple[str, str, str], ...] = (
     ("/jobs", "/jobs [<lead-id>]", "List jobs or show progress and evidence for one lead"),
     ("/cancel", "/cancel <l-id>", "Cancel a running job and return its lead to approved"),
     ("/entity", "/entity <e-id>", "Show an entity's details, relations and evidence"),
-    ("/status", "/status", "Show investigation status, specialists and lead counts"),
+    (
+        "/status",
+        "/status",
+        "Show investigation status, models and their endpoints, specialists and lead counts",
+    ),
     ("/help", "/help", "Show available commands"),
     ("/quit", "/quit", "Exit the session (asks before cancelling running jobs)"),
 )
@@ -326,6 +353,9 @@ class Session:
         checkpointer: Any,
         llm_network: httpcore2.NetworkBackend | None = None,
         dispatcher: LeadDispatcher,
+        provider_gate: ProviderGate,
+        lead_use: ProviderUse | None,
+        models: Sequence[ModelInUse] = (),
         capabilities: tuple[SpecialistCapabilities, ...],
         console: Console,
         panel: BottomPanel,
@@ -340,6 +370,13 @@ class Session:
         self.checkpointer = checkpointer
         self._llm_network = llm_network
         self.dispatcher = dispatcher
+        self.provider_gate = provider_gate
+        self.lead_use = lead_use
+        """The lead model's provider, which chat and report turns must clear first."""
+        self.models = tuple(models)
+        """The models this session may call, as resolved when it opened (ADR-0028)."""
+        self.earlier_model: str | None = None
+        """The lead model the conversation used before this session, when it was another."""
         self.capabilities = capabilities
         self.policy: AutoApprovePolicy = config.auto_approve
         self.console = console
@@ -392,10 +429,13 @@ class Session:
         """Open the transcript with the investigation and any recovery notices."""
         inv = await self.store.get_investigation(self.investigation)
         self.echo(
-            f"vante {__version__} · {inv.name} · {self.config.models.lead}", style="bold cyan"
+            f"vante {__version__} · {inv.name} · {self.config.models.lead or 'no lead model'}",
+            style="bold cyan",
         )
         if inv.purpose:
             self.echo(f"Purpose: {inv.purpose}")
+        self._show_models()
+        await self._disclose_model_change()
         disabled = sum(not cap.enabled for cap in self.capabilities)
         if disabled:
             noun = "specialist" if disabled == 1 else "specialists"
@@ -419,6 +459,102 @@ class Session:
                 self._startup_progress.cancel()
                 await asyncio.gather(self._startup_progress, return_exceptions=True)
                 self._startup_progress = None
+
+    def _show_models(self) -> None:
+        """One line per model: who calls it, how its requests travel, and whether its provider
+        still needs approval."""
+        for index, model in enumerate(self.models):
+            route = model_route(model, self.config)
+            line = f"{model.reference} for {', '.join(model.users)} · {route}"
+            clearance = self._clearance(model)
+            if clearance not in (None, Clearance.TRUSTED, Clearance.APPROVED):
+                line += f" · {clearance}"
+            self.echo(("Models: " if index == 0 else " " * 8) + line, style="dim")
+        remote = remote_when_mixed(self.models)
+        if remote:
+            places = ", ".join(
+                dict.fromkeys(f"{m.alias} ({m.provider.base_url})" for m in remote if m.provider)
+            )
+            self.echo(
+                "This session mixes local and remote providers: evidence and conversation history "
+                f"sent to {places} leave this machine.",
+                style="bold yellow",
+            )
+
+    async def _disclose_model_change(self) -> None:
+        """Say so before anything is sent when the conversation goes on with another model, or
+        with the same model reference at another endpoint."""
+        current = self.config.models.lead
+        last = await self._last_lead_call()
+        if current is None or last is None:
+            return
+        use = self.lead_use
+        earlier, earlier_endpoint = last.model, last.endpoint
+        endpoint = None if use is None else use.endpoint
+        # A new alias names its provider itself; the same alias may point somewhere else now.
+        moved = (
+            _alias(earlier) == _alias(current)
+            and earlier_endpoint is not None
+            and endpoint is not None
+            and earlier_endpoint != endpoint
+        )
+        if earlier == current and not moved:
+            return
+        if earlier != current:
+            self.earlier_model = earlier
+        if moved:
+            notice = (
+                f"The conversation so far used {earlier} at {earlier_endpoint}; this session "
+                f"continues it with {current} at {endpoint}."
+            )
+        else:
+            notice = (
+                f"The conversation so far used {earlier}; this session continues it with {current}."
+            )
+        try:
+            cleared = self.provider_gate.is_cleared(use)
+        except ApprovalError:
+            cleared = False
+        if use is not None and not cleared:
+            notice += (
+                f" Its history goes to {use.alias} ({use.endpoint}) only once you approve that "
+                "provider."
+            )
+        self.echo(notice, style="yellow")
+
+    async def _last_lead_call(self) -> UsageRecord | None:
+        """The usage record of the lead model's last answer on this investigation's thread,
+        if it has one."""
+        thread = {"configurable": {"thread_id": investigation_thread_id(self.investigation)}}
+        if await self.checkpointer.aget_tuple(thread) is None:
+            return None
+        usage = await self.store.list_usage(self.investigation)
+        lead_calls = [u for u in usage if u.role == ModelRole.LEAD.value and u.lead is None]
+        return lead_calls[-1] if lead_calls else None
+
+    def _show_endpoints(self) -> None:
+        """Each model's endpoint, route and approval, as the session resolved them at open."""
+        if not self.models:
+            self.echo("Models: none (no lead model)")
+            return
+        self.echo("Models:")
+        for model in self.models:
+            self.echo(f"  {model.reference} for {', '.join(model.users)}")
+            route = model_route(model, self.config)
+            if model.provider is None:
+                self.echo(f"    {route}", style="yellow")
+            else:
+                self.echo(f"    {model.provider.base_url} · {route} · {self._clearance(model)}")
+
+    def _clearance(self, model: ModelInUse) -> Clearance | str | None:
+        """Whether `model`'s provider is trusted, approved or needs approval; `None` without a
+        provider."""
+        if model.provider is None:
+            return None
+        try:
+            return self.provider_gate.clearance(model.alias, model.provider.base_url)
+        except ApprovalError:
+            return "approval unknown"
 
     def _show_brief(self, inv: Investigation, seeds: list[StoredEntity]) -> None:
         if inv.brief is not None and inv.brief:
@@ -520,9 +656,20 @@ class Session:
     async def _guard_turn(self) -> AsyncGenerator[None]:
         try:
             yield
+        except (ProviderNotApproved, ApprovalError) as error:
+            # Only this turn is blocked; the session goes on (ADR-0028).
+            self.echo(f"Lead agent: {error}", style="red")
         except Exception as error:
             detail = str(error) or type(error).__name__
             self.echo(f"Lead agent: {detail} Check your provider with `vante setup`.", style="red")
+            if self.earlier_model is not None and is_rejected_request(error):
+                # The history may be what the new model refused; it stays, never deleted.
+                self.echo(
+                    f"vante kept the conversation held with {self.earlier_model}; if "
+                    f"{self.config.models.lead} can't continue it, set [models] lead back to "
+                    f"{self.earlier_model}.",
+                    style="yellow",
+                )
         finally:
             self._clear_activity()
             # Proposals commit independently of the turn, even on Ctrl-C or provider errors.
@@ -532,6 +679,10 @@ class Session:
 
     async def _deliver_reports(self) -> None:
         async with self._guard_turn():
+            if not await has_pending_reports(self.store, self.investigation):
+                return
+            # Before any history is sent; denying leaves the reports pending.
+            await self.provider_gate.clear(self.lead_use)
             report = await report_turn(
                 store=self.store,
                 investigation=self.investigation,
@@ -644,6 +795,7 @@ class Session:
             reply.feed(chunk)
 
         async with self._guard_turn():
+            await self.provider_gate.clear(self.lead_use)
             try:
                 result = await chat_turn(
                     store=self.store,
@@ -1119,6 +1271,7 @@ class Session:
             else "from config"
         )
         self.echo(f"Auto-approve policy: {self.policy.value} ({policy_note})")
+        self._show_endpoints()
         self.echo(f"Entities: {len(entities)} ({len(seeds)} seeds)")
         self._show_brief(inv, seeds)
         self._show_specialists()
@@ -1151,12 +1304,26 @@ class Session:
 
     async def confirm_pull(self, name: str, size: int | None) -> bool:
         detail = "size unknown" if size is None else f"≈{format_size(size)}"
+        return await self._ask(
+            f"{name}'s image isn't pulled ({detail}). Pull it now? [Y/n] ", default=True
+        )
+
+    async def confirm_provider(self, use: ProviderUse) -> bool:
+        """Show where `use` would send data and ask for the analyst's affirmative approval."""
+        for line in describe_use(use):
+            self.echo(line, style="yellow")
+        return await self._ask(
+            f"Approve {use.alias} for this project? [y/N] ", default=False, drop_typeahead=True
+        )
+
+    async def _ask(self, question: str, *, default: bool, drop_typeahead: bool = False) -> bool:
+        """Ask a yes/no question once any streamed reply has finished; Ctrl-D answers no."""
         await self._stream_done.wait()
         self._panel.pause()
         async with self._terminal:
             try:
                 return await self._panel.ask(
-                    f"{name}'s image isn't pulled ({detail}). Pull it now? [Y/n] ", default=True
+                    question, default=default, drop_typeahead=drop_typeahead
                 )
             except EOFError:
                 return False
@@ -1249,6 +1416,13 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             await self.dispatcher.cancel_all()
+
+
+def _alias(model: str) -> str | None:
+    try:
+        return parse_model_reference(model)[0]
+    except ValueError:
+        return None
 
 
 def _format_evidence_summary(evidence: Evidence) -> str:
@@ -1355,6 +1529,13 @@ async def run_session(
             def update_capabilities(current: tuple[SpecialistCapabilities, ...]) -> None:
                 session_ref[0].capabilities = current
 
+            async def confirm_provider(use: ProviderUse) -> bool:
+                return await session_ref[0].confirm_provider(use)
+
+            # One gate for the session: chat, report turns and every lead's specialist.
+            gate = ProviderGate(project, trusted=trusted_providers(config), ask=confirm_provider)
+            lead_use = provider_use(config, ModelRole.LEAD, purpose=LEAD_AGENT, source=source)
+
             dispatcher = LeadDispatcher(
                 on_capabilities=update_capabilities,
                 confirm_pull=confirm_pull,
@@ -1370,6 +1551,7 @@ async def run_session(
                 transport=transport,
                 network=network,
                 llm_network=llm_network,
+                provider_gate=gate,
                 on_finish=handle_finish,
                 on_error=handle_error,
             )
@@ -1380,7 +1562,7 @@ async def run_session(
                 completer=completer,
                 input=prompt_input,
                 output=prompt_output,
-                model=_redact(config.models.lead),
+                model=_redact(config.models.lead or "no lead model"),
                 investigation=_redact(resolved_inv),
                 policy=current_policy,
                 interrupt=lambda: session_ref[0].interrupt(),
@@ -1397,8 +1579,18 @@ async def run_session(
                     store=store,
                     checkpointer=checkpointer,
                     dispatcher=dispatcher,
+                    provider_gate=gate,
+                    lead_use=lead_use,
                     llm_network=llm_network,
                     capabilities=caps,
+                    models=models_in_use(
+                        config,
+                        {
+                            cap.specialist.name: cap.specialist.model
+                            for cap in caps
+                            if cap.enabled and cap.specialist.model is not None
+                        },
+                    ),
                     console=out_console,
                     panel=panel,
                     completer=completer,

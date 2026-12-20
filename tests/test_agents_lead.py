@@ -10,8 +10,11 @@ from typing import Any, override
 
 import pytest
 from fake_containers import FakeContainerCli
-from fake_llm import ScriptedCall, ScriptedChatModel, ScriptedTurn
+from fake_llm import FAKE_LEAD, ScriptedCall, ScriptedChatModel, ScriptedTurn
+from fake_provider import FakeEndpoint, Reply, Status
+from fake_provider import ToolCall as ProviderToolCall
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -54,6 +57,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         if name.startswith("VANTE_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 @pytest.fixture
@@ -80,6 +84,7 @@ def install_model(
     factory: Callable[[ModelRole, Config, str], ScriptedChatModel],
 ) -> None:
     monkeypatch.setattr(llm, "test_chat_model", factory)
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 async def test_chat_turn_calls_graph_tool_streams_reply_records_usage_and_builds_system_prompt(
@@ -101,8 +106,8 @@ async def test_chat_turn_calls_graph_tool_streams_reply_records_usage_and_builds
     )
     seen_roles: list[tuple[ModelRole, str]] = []
 
-    def factory(role: ModelRole, cfg: Config, model_spec: str) -> ScriptedChatModel:
-        seen_roles.append((role, model_spec))
+    def factory(role: ModelRole, cfg: Config, model_reference: str) -> ScriptedChatModel:
+        seen_roles.append((role, model_reference))
         return fake
 
     install_model(monkeypatch, factory)
@@ -167,6 +172,8 @@ async def test_chat_turn_calls_graph_tool_streams_reply_records_usage_and_builds
         ("lead", None, 120, 15),
         ("lead", None, 180, 22),
     ]
+    # The configured model and the one the provider reported are both kept.
+    assert {(u.model, u.returned_model) for u in usage} == {(config.models.lead, "fake-chat-model")}
 
     # System prompt contains role, purpose, initial brief, only enabled specialists (with
     # pullable adapter marked not pulled yet) and lead backlog counts.
@@ -468,7 +475,7 @@ async def test_report_turn_delivers_finished_leads_once_updates_brief_and_audits
         )
         seen_roles: list[ModelRole] = []
 
-        def factory(role: ModelRole, cfg: Config, model_spec: str) -> ScriptedChatModel:
+        def factory(role: ModelRole, cfg: Config, model_reference: str) -> ScriptedChatModel:
             seen_roles.append(role)
             return fake
 
@@ -541,9 +548,8 @@ async def test_report_turn_delivers_finished_leads_once_updates_brief_and_audits
     assert "subfinder timed out" in brief_prompt
 
 
-@pytest.mark.parametrize("thinking", [False, True])
 async def test_chat_turn_delivers_pending_reports_before_answering(
-    thinking: bool, project: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with await Store.open(project) as store:
         async with store.write() as tx:
@@ -563,11 +569,7 @@ async def test_chat_turn_delivers_pending_reports_before_answering(
                 result_summary="DNS returned MX mail.example.com.",
             )
 
-        if thinking:
-            monkeypatch.setenv("VANTE_THINKING__LEAD", "medium")
-        fake = _StreamingFakeModel(
-            thoughts=("report notes",),
-            chunk_size=100,
+        fake = ScriptedChatModel(
             script=[
                 # 1) Report turn summary
                 "Delivered l1: found MX mail.example.com.",
@@ -575,7 +577,7 @@ async def test_chat_turn_delivers_pending_reports_before_answering(
                 "Updated brief: example.com has MX mail.example.com.",
                 # 3) Chat turn answer
                 "The new finding is MX mail.example.com from l1.",
-            ],
+            ]
         )
         install_model(monkeypatch, lambda *_: fake)
         reg = fixture_registry()
@@ -586,24 +588,21 @@ async def test_chat_turn_delivers_pending_reports_before_answering(
         caps = await specialist_capabilities(config, reg, containers)
         events: list[str] = []
 
-        thoughts: list[str] = []
         async with open_checkpointer(project) as checkpointer:
-            with observe_thinking(lambda _, text, seconds: thoughts.append(text or "")):
-                result = await chat_turn(
-                    store=store,
-                    investigation="acme",
-                    text="What changed?",
-                    capabilities=caps,
-                    config=config,
-                    checkpointer=checkpointer,
-                    on_report=lambda r: events.append(f"report:{r.summary}"),
-                    on_text=lambda chunk: events.append(f"text:{chunk}"),
-                )
+            result = await chat_turn(
+                store=store,
+                investigation="acme",
+                text="What changed?",
+                capabilities=caps,
+                config=config,
+                checkpointer=checkpointer,
+                on_report=lambda r: events.append(f"report:{r.summary}"),
+                on_text=lambda chunk: events.append(f"text:{chunk}"),
+            )
 
         l1_after = await store.get_lead(l1.id)
         inv_after = await store.get_investigation("acme")
 
-    assert "".join(thoughts) == ("report notes" if thinking else "")
     assert result.delivered_report is not None
     assert result.delivered_report.delivered_leads == (l1.id,)
     assert result.reply == "The new finding is MX mail.example.com from l1."
@@ -1005,7 +1004,6 @@ class _StreamingFakeModel(ScriptedChatModel):
     """Fake model that streams each scripted reply in multiple `AIMessageChunk` deltas."""
 
     chunk_size: int = 5
-    thoughts: tuple[str, ...] = ()
 
     @override
     async def _astream(
@@ -1018,25 +1016,6 @@ class _StreamingFakeModel(ScriptedChatModel):
         result = self._next_result(messages, kwargs)
         msg = result.generations[0].message
         assert isinstance(msg, AIMessage)
-        if len(self.calls) == 1 and self.thoughts:
-            for part in self.thoughts:
-                yield ChatGenerationChunk(
-                    message=AIMessageChunk(
-                        content=[{"type": "thinking", "index": 0, "thinking": part}]
-                    )
-                )
-            yield ChatGenerationChunk(
-                message=AIMessageChunk(
-                    content=[
-                        {
-                            "type": "thinking",
-                            "index": 0,
-                            "thinking": "",
-                            "signature": "signed-block",
-                        }
-                    ]
-                )
-            )
         text = str(msg.content)
         pieces = [text[i : i + self.chunk_size] for i in range(0, len(text), self.chunk_size)] or [
             ""
@@ -1081,6 +1060,8 @@ async def test_chat_turn_streams_multiple_chunks_incrementally(
     assert chunks == ["Hell", "o an", "alys", "t!"]
     assert result.reply == "Hello analyst!"
     assert [(u.input_tokens, u.output_tokens) for u in usage] == [(40, 8)]
+    # The streamed chunks carry no model name, so the returned model is unknown.
+    assert [u.returned_model for u in usage] == [None]
 
 
 async def test_propose_lead_rejects_disabled_specialist_and_computes_hop_depth(
@@ -1203,7 +1184,8 @@ async def test_lead_agent_redacts_secrets_in_chat_and_brief(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api_key = "sk-ant-fixture-value-9876543210"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     reg = fixture_registry()
     containers = FakeContainerCli()
     config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
@@ -1260,7 +1242,8 @@ async def test_streaming_redacts_secret_split_across_four_char_chunks(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api_key = "sk-ant-split-secret-9876543210"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     reg = fixture_registry()
     containers = FakeContainerCli()
     config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
@@ -1287,7 +1270,7 @@ async def test_streaming_redacts_secret_split_across_four_char_chunks(
     assert all(api_key not in chunk for chunk in emitted)
     joined = "".join(emitted)
     assert api_key not in joined
-    assert joined == "Found key [REDACTED:providers.anthropic.api_key] in output."
+    assert joined == "Found key [REDACTED:providers.gateway.api_key] in output."
     assert result.reply == joined
 
 
@@ -1415,7 +1398,8 @@ async def test_chat_turn_redacts_analyst_input_and_propose_lead_tool_errors_befo
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api_key = "sk-ant-prompt-secret-9876543210"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     reg = fixture_registry()
     containers = FakeContainerCli()
     config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
@@ -1465,7 +1449,7 @@ async def test_chat_turn_redacts_analyst_input_and_propose_lead_tool_errors_befo
     first_human = fake.calls[0].messages[1]
     assert isinstance(first_human, HumanMessage)
     assert api_key not in str(first_human.content)
-    assert "[REDACTED:providers.anthropic.api_key]" in str(first_human.content)
+    assert "[REDACTED:providers.gateway.api_key]" in str(first_human.content)
 
     # ToolException messages echoed back from propose_lead must also be redacted.
     tool_msgs = [m for m in fake.calls[1].messages if isinstance(m, ToolMessage)]
@@ -1473,7 +1457,7 @@ async def test_chat_turn_redacts_analyst_input_and_propose_lead_tool_errors_befo
     for msg in tool_msgs:
         content = str(msg.content)
         assert api_key not in content
-        assert "[REDACTED:providers.anthropic.api_key]" in content
+        assert "[REDACTED:providers.gateway.api_key]" in content
 
 
 async def test_graph_recursion_error_is_wrapped_in_lead_agent_error(
@@ -1675,30 +1659,190 @@ async def test_report_of_failed_attempt_does_not_consume_successful_retry(
         assert await deliver() is None
 
 
-@pytest.mark.parametrize("version", ["v0", "v1"])
-async def test_thinking_is_redacted_replayed_for_tools_and_absent_from_checkpoints(
-    project: Path, monkeypatch: pytest.MonkeyPatch, version: str
-) -> None:
-    monkeypatch.setenv("LC_OUTPUT_VERSION", version)
+PROPOSAL = {"specialist": "infra-mapper", "subjects": ["e1"], "rationale": "Map example.com."}
 
-    monkeypatch.setenv("VANTE_THINKING__LEAD", "high")
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
-    config = load_config(project_dir=project)
-    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
-    fake = _StreamingFakeModel(
+
+async def test_chat_turn_runs_no_call_from_an_invalid_reply_and_corrects_once(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = ScriptedChatModel(
         script=[
-            ScriptedTurn(tool_calls=(ScriptedCall("find_entities", {"type": "domain"}),)),
-            "Answer",
-            "Follow-up",
-        ],
-        output_version="v0",  # Match the native format pinned by chat_model.
-        thoughts=("private sensitive-", "key details"),
+            ScriptedTurn(
+                tool_calls=(
+                    ScriptedCall("propose_lead", PROPOSAL, id="valid"),
+                    ScriptedCall("propose_lead", {"specialist": "infra-mapper"}, id="bad"),
+                )
+            ),
+            "Corrected answer.",
+        ]
     )
     install_model(monkeypatch, lambda *_: fake)
-    events: list[tuple[str, str | None, int]] = []
-    replies: list[str] = []
-    with observe_thinking(lambda source, text, seconds: events.append((source, text, seconds))):
-        async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        result = await chat_turn(
+            store=store,
+            investigation="acme",
+            text="Propose something.",
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+        )
+        leads = await store.list_leads("acme")
+
+    assert result.reply == "Corrected answer."
+    assert leads == []
+    assert result.proposed_leads == ()
+    replies = {m.tool_call_id: m for m in fake.calls[1].messages if isinstance(m, ToolMessage)}
+    assert set(replies) == {"valid", "bad"}
+    assert "missing subjects" in str(replies["bad"].content)
+    assert all(reply.status == "error" for reply in replies.values())
+
+
+async def test_chat_turn_fails_after_a_failed_correction_and_the_next_turn_starts_clean(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = ScriptedTurn(tool_calls=(ScriptedCall("launch_scan", {}),))
+    failing = ScriptedChatModel(script=[unknown, unknown, "never reached"])
+    install_model(monkeypatch, lambda *_: failing)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        with pytest.raises(LeadAgentError, match=r"^invalid tool call .*launch_scan"):
+            await chat_turn(
+                store=store,
+                investigation="acme",
+                text="Scan it.",
+                capabilities=caps,
+                config=config,
+                checkpointer=checkpointer,
+            )
+        assert len(failing.calls) == 2
+
+        recovering = ScriptedChatModel(script=["Fresh start."])
+        install_model(monkeypatch, lambda *_: recovering)
+        result = await chat_turn(
+            store=store,
+            investigation="acme",
+            text="Hello again.",
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+        )
+
+    assert result.reply == "Fresh start."
+    sent = recovering.calls[0].messages
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+
+
+async def test_report_turn_with_a_failed_correction_writes_no_brief_and_leaves_reports_pending(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with await Store.open(project) as store:
+        async with store.write() as tx:
+            l1 = await tx.create_lead(
+                "acme",
+                specialist="infra-mapper",
+                subjects=[VanteId.parse("e1")],
+                rationale="map seed",
+                proposed_by=Actor.BLACKBOARD,
+            )
+            await tx.transition_lead(l1.id, LeadState.APPROVED, actor=Actor.ANALYST)
+            await tx.transition_lead(l1.id, LeadState.RUNNING, actor=Actor.SYSTEM)
+            await tx.transition_lead(
+                l1.id, LeadState.DONE, actor=Actor.SYSTEM, result_summary="Found a host."
+            )
+        bad = ScriptedTurn(tool_calls=(ScriptedCall("propose_lead", {"subjects": ["e1"]}),))
+        fake = ScriptedChatModel(script=[bad, bad, "never", "never"])
+        install_model(monkeypatch, lambda *_: fake)
+        config = load_config(
+            project_dir=project, investigation_dir=project / "investigations" / "acme"
+        )
+        caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+
+        async with open_checkpointer(project) as checkpointer:
+            with pytest.raises(LeadAgentError, match=r"^invalid tool call"):
+                await report_turn(
+                    store=store,
+                    investigation="acme",
+                    capabilities=caps,
+                    config=config,
+                    checkpointer=checkpointer,
+                )
+        inv = await store.get_investigation("acme")
+        lead = await store.get_lead(l1.id)
+
+    assert len(fake.calls) == 2  # no brief call
+    assert inv.brief is None
+    assert lead.reported_at is None
+
+
+class _ProviderError(Exception):
+    """A provider SDK error as servers without a dedicated context-overflow type raise it."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(ContextOverflowError("prompt is too long: 210000 tokens"), id="typed"),
+        pytest.param(
+            _ProviderError(
+                "Error code: 400 - This model's maximum context length is 32768 tokens", 400
+            ),
+            id="local-server-wording",
+        ),
+        pytest.param(
+            _ProviderError(
+                "Error code: 422 - Input validation error: `inputs` tokens + `max_new_tokens` "
+                "must be <= 8192. Given: 9000 `inputs` tokens and 512 `max_new_tokens`; "
+                "too many tokens",
+                422,
+            ),
+            id="unprocessable",
+        ),
+    ],
+)
+async def test_chat_turn_turns_a_context_limit_error_into_advice(
+    project: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    fake = ScriptedChatModel(script=[error])
+    install_model(monkeypatch, lambda *_: fake)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        with pytest.raises(LeadAgentError) as raised:
+            await chat_turn(
+                store=store,
+                investigation="acme",
+                text="Summarize everything.",
+                capabilities=caps,
+                config=config,
+                checkpointer=checkpointer,
+            )
+
+    message = str(raised.value)
+    assert FAKE_LEAD in message
+    assert "context window" in message
+    assert "[models] lead" in message
+
+
+async def test_chat_turn_leaves_other_provider_errors_alone(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = ScriptedChatModel(script=[_ProviderError("Error code: 400 - bad tool schema", 400)])
+    install_model(monkeypatch, lambda *_: fake)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        with pytest.raises(_ProviderError):
             await chat_turn(
                 store=store,
                 investigation="acme",
@@ -1706,27 +1850,196 @@ async def test_thinking_is_redacted_replayed_for_tools_and_absent_from_checkpoin
                 capabilities=caps,
                 config=config,
                 checkpointer=checkpointer,
-                on_text=replies.append,
             )
 
-            await chat_turn(
+
+# Through a real provider: an OpenAI-compatible endpoint that streams
+
+
+async def _chat_against(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, endpoint: FakeEndpoint
+) -> tuple[ChatTurnResult | BaseException, list[str], list[Any]]:
+    global_config = tmp_path / "xdg" / "vante" / "config.toml"
+    global_config.parent.mkdir(parents=True, exist_ok=True)
+    global_config.write_text('[providers.gateway]\nbase_url = "https://gateway.example/v1"\n')
+    monkeypatch.setenv("VANTE_MODELS__LEAD", "gateway:big-model")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sk-gw-test")
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+    shown: list[str] = []
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        try:
+            result: ChatTurnResult | BaseException = await chat_turn(
                 store=store,
                 investigation="acme",
-                text="Next",
+                text="What do we have?",
                 capabilities=caps,
                 config=config,
                 checkpointer=checkpointer,
+                on_text=shown.append,
+                llm_network=endpoint.network,
             )
+        except Exception as error:
+            result = error
+        usage = await store.list_usage("acme")
+    return result, shown, usage
 
-    assert "".join(replies) == "Answer"
-    assert (
-        "".join(text or "" for _, text, _ in events)
-        == "private [REDACTED:providers.anthropic.api_key] details"
+
+async def test_a_reply_that_breaks_off_mid_stream_is_never_asked_for_again(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The role event, then "We ", "have" and the connection drops.
+    endpoint = FakeEndpoint(replies=[Reply(text="", chunks=["We ", "have", " e1."], drop_after=3)])
+
+    result, shown, usage = await _chat_against(project, monkeypatch, tmp_path, endpoint)
+
+    assert isinstance(result, Exception)
+    # At most what arrived is shown, once: the redactor may still hold back its tail.
+    assert "We have".startswith("".join(shown))
+    assert len(endpoint.chat_requests()) == 1
+    assert endpoint.bodies()[0]["stream"] is True
+    assert usage == []  # the provider reported no usage for the broken-off reply
+
+
+async def test_a_rate_limited_chat_turn_recovers_and_records_one_usage_row(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    endpoint = FakeEndpoint(replies=[Status(429), Reply(text="", chunks=["We have e1."])])
+
+    result, shown, usage = await _chat_against(project, monkeypatch, tmp_path, endpoint)
+
+    assert isinstance(result, ChatTurnResult)
+    assert result.reply == "We have e1."
+    assert "".join(shown) == "We have e1."
+    assert len(endpoint.chat_requests()) == 2
+    assert [(row.model, row.returned_model, row.input_tokens) for row in usage] == [
+        ("gateway:big-model", "big-model", 3)
+    ]
+
+
+# Thinking: reasoning text an endpoint returns
+
+
+THINKING_KEY = "sk-gw-split-secret-0123456789"
+
+
+async def _think_against(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: FakeEndpoint,
+    *,
+    thinking: str = "medium",
+    streaming: bool = True,
+    texts: tuple[str, ...] = ("What do we have?",),
+) -> tuple[list[tuple[str, str | None, int]], list[str]]:
+    global_config = tmp_path / "xdg" / "vante" / "config.toml"
+    global_config.parent.mkdir(parents=True, exist_ok=True)
+    global_config.write_text(
+        '[providers.gateway]\nbase_url = "https://gateway.example/v1"\n'
+        f"streaming = {str(streaming).lower()}\n"
     )
-    assert events[-1][:2] == ("lead", None)
-    assert "private sensitive-key details" in str(fake.calls[1].messages)
-    assert "signed-block" in str(fake.calls[1].messages)
-    assert "Answer" in str(fake.calls[2].messages)
-    assert "signed-block" not in str(fake.calls[2].messages)
-    assert b"signed-block" not in (project / CHECKPOINTS_NAME).read_bytes()
+    monkeypatch.setenv("VANTE_MODELS__LEAD", "gateway:big-model")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", THINKING_KEY)
+    monkeypatch.setenv("VANTE_THINKING__LEAD", thinking)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, fixture_registry(), FakeContainerCli())
+    events: list[tuple[str, str | None, int]] = []
+    shown: list[str] = []
+    with observe_thinking(lambda source, text, seconds: events.append((source, text, seconds))):
+        async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+            for text in texts:
+                await chat_turn(
+                    store=store,
+                    investigation="acme",
+                    text=text,
+                    capabilities=caps,
+                    config=config,
+                    checkpointer=checkpointer,
+                    on_text=shown.append,
+                    llm_network=endpoint.network,
+                )
+    return events, shown
+
+
+def _thoughts(events: list[tuple[str, str | None, int]]) -> list[str]:
+    """The reasoning of each model call, in order: its deltas up to the call's end."""
+    calls: list[str] = []
+    current = ""
+    for source, text, _ in events:
+        assert source == "lead"
+        if text is None:
+            calls.append(current)
+            current = ""
+        else:
+            current += text
+    assert current == ""  # every call that thought ended with a timing event
+    return calls
+
+
+async def test_streamed_reasoning_is_redacted_for_the_panel_and_never_sent_back_or_saved(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lookup = ProviderToolCall("find_entities", json.dumps({"type": "domain"}), id="call_find")
+    endpoint = FakeEndpoint(
+        replies=[
+            # The key arrives split across two reasoning deltas.
+            Reply(
+                text="",
+                reasoning=["private sk-gw-split-", "secret-0123456789 notes"],
+                tool_calls=[lookup],
+            ),
+            Reply(text="Answer", reasoning=["more ", "notes"]),
+            Reply(text="Follow-up"),
+        ]
+    )
+
+    events, shown = await _think_against(
+        project, monkeypatch, tmp_path, endpoint, texts=("What do we have?", "And now?")
+    )
+
+    assert _thoughts(events) == [
+        "private [REDACTED:providers.gateway.api_key] notes",
+        "more notes",
+    ]
+    assert all(THINKING_KEY not in (text or "") for _, text, _ in events)
+    assert "".join(shown) == "AnswerFollow-up"
+    for body in endpoint.bodies()[1:]:
+        sent = json.dumps(body["messages"])
+        assert "private" not in sent
+        assert "more notes" not in sent
+        assert "reasoning" not in sent
+    saved = (project / CHECKPOINTS_NAME).read_bytes()
+    assert b"private" not in saved
+    assert b"more notes" not in saved
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "complete"])
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+async def test_reasoning_in_either_field_is_shown_whether_or_not_the_endpoint_streams(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, streaming: bool, field: str
+) -> None:
+    endpoint = FakeEndpoint(
+        replies=[Reply(text="Answer", reasoning=["weighing ", "e1"], reasoning_field=field)]
+    )
+
+    events, shown = await _think_against(
+        project, monkeypatch, tmp_path, endpoint, streaming=streaming
+    )
+
+    assert _thoughts(events) == ["weighing e1"]
+    assert "".join(shown) == "Answer"
+    assert endpoint.bodies()[0]["reasoning_effort"] == "medium"
+
+
+async def test_with_thinking_off_returned_reasoning_is_neither_shown_nor_saved(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    endpoint = FakeEndpoint(replies=[Reply(text="Answer", reasoning=["private ", "notes"])])
+
+    events, shown = await _think_against(project, monkeypatch, tmp_path, endpoint, thinking="off")
+
+    assert events == []
+    assert "".join(shown) == "Answer"
+    assert "reasoning_effort" not in endpoint.bodies()[0]
     assert b"private" not in (project / CHECKPOINTS_NAME).read_bytes()

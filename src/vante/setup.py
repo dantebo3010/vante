@@ -2,23 +2,31 @@
 
 `run_setup` checks the container runtime with `vante doctor`'s checks, shows how much the
 pinned images that aren't pulled yet download and pulls them through `vante tools pull`'s
-code, stores the LLM provider's API key in the OS keychain once one cheap authenticated
-request has accepted it, and writes default models to the global config where it names none
-(ADR-0020, ADR-0025). Each step shows what is done already and asks only about the rest.
+code, and gets the LLM ready (ADR-0028). Without a lead model it asks for one provider (an
+alias, the API base URL, whether it needs a key, the key) and the model ID, and writes the
+provider and ``[models] lead`` to the global config. For each provider in use that needs a
+key and has none, it asks for the key and stores it in the OS keychain, bound to the
+endpoint. Each step shows what is done already and asks only about the rest.
 
 The key goes only into the OS keychain: never into the global config, a log or the output.
 Without a usable keychain, setup explains how to set the ``VANTE_*`` variable instead and
-writes the key nowhere. Besides the image pulls, the key check is the only thing that reaches
-the network, and it goes through `vante.llm.chat_model`, so it takes the LLM's egress.
+writes the key nowhere. Nothing reaches a provider unless the analyst opts into the
+connection check (``--test-llm``, or a yes to the question): one
+`vante.llm_transport.probe_provider` GET of the models list, over the LLM's route, never an
+inference request. Setup saves the settings whatever the check finds, so a provider can be set
+up before its server is running; a key the endpoint refuses is stored only if the analyst keeps
+it anyway.
 """
 
 import asyncio
+import copy
 import os
 import tempfile
 import tomllib
 from collections.abc import Mapping, MutableMapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import keyring.errors
 import tomlkit
@@ -27,7 +35,18 @@ import tomlkit.exceptions
 from vante.adapters.base import RunnerError
 from vante.adapters.images import PinnedImage, download_size
 from vante.adapters.registry import Registry
-from vante.config import Config, ModelRole, ModelsSettings
+from vante.config import (
+    PROVIDER_ALIAS,
+    Config,
+    ConfigError,
+    ModelRole,
+    is_loopback_url,
+    is_plain_http_off_loopback,
+    load_config,
+    normalize_base_url,
+    parse_model_reference,
+    setting_source,
+)
 from vante.container_runner import ContainerCli, PullError
 from vante.doctor import (
     Check,
@@ -35,18 +54,21 @@ from vante.doctor import (
     Status,
     check_runtime,
     ignored_variables,
-    provider_key_check,
+    probe_check,
+    provider_check,
 )
 from vante.keys import (
-    PROVIDER_NAMES,
     configured_providers,
     keychain_chains_a_file_keyring,
     keychain_entry,
     keychain_usable,
     provider_account,
+    provider_key_path,
+    provider_key_source,
     provider_key_variable,
     store_provider_key,
 )
+from vante.llm_transport import ProbeResult, ProbeStatus, probe_provider
 from vante.redaction import register_secret
 from vante.tools import format_size, pull_image, pull_plan
 
@@ -63,8 +85,13 @@ class Prompter(Protocol):
         """Show one line of text."""
         ...
 
-    def confirm(self, question: str) -> bool:
-        """Ask a yes-or-no question whose default is yes."""
+    def ask(self, question: str) -> str:
+        """Ask for a line of text, shown as it is typed."""
+        ...
+
+    def confirm(self, question: str, *, default: bool = True) -> bool:
+        """Ask a yes-or-no question whose answer is `default` unless the analyst says
+        otherwise."""
         ...
 
     def secret(self, question: str) -> str:
@@ -73,7 +100,7 @@ class Prompter(Protocol):
 
 
 class SetupError(Exception):
-    """Setup can't do a step without risking what the analyst already has."""
+    """Setup can't write the global config without changing what else it says."""
 
 
 def run_setup(
@@ -85,23 +112,22 @@ def run_setup(
     global_config: Path,
     env: Mapping[str, str] | None = None,
     minimal: bool = False,
-    verify: bool = True,
+    test_llm: bool = False,
 ) -> bool:
     """Take this machine to ready under the global `config`, and say whether it is.
 
-    `global_config` is the file default models are written to. `env` is the process
-    environment `config` was loaded from; the real one when `None`. `minimal` skips the
-    images, and `verify` checks a new key with the provider before storing it.
+    `global_config` is the file a new provider and the lead model are written to. `env` is the
+    process environment `config` was loaded from; the real one when `None`. `minimal` skips
+    the images. `test_llm` checks the connection to each provider in use without asking;
+    otherwise setup offers the check only after the analyst entered something, and never
+    sends anything unless they say yes.
     """
     runtime = asyncio.run(check_runtime(containers, Path(config.container.cli).name))
     prompter.report("Container runtime", runtime.checks)
     images = _images(prompter, registry, containers, config, runtime, minimal=minimal)
-    providers = [
-        _provider(prompter, provider, config, env, verify=verify)
-        for provider in configured_providers(config)
-    ]
-    models = _models(prompter, global_config)
-    return runtime.usable and images and all(providers) and models
+    prompter.report("LLM provider", ignored_variables(env))
+    llm = _LlmStep(prompter, global_config, env).run(config, test_llm=test_llm)
+    return runtime.usable and images and llm
 
 
 def _images(
@@ -198,89 +224,204 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
-def _provider(
-    prompter: Prompter,
-    provider: str,
-    config: Config,
-    env: Mapping[str, str] | None,
-    *,
-    verify: bool,
-) -> bool:
-    """Make sure `provider`'s key resolves, asking for one and storing it if it doesn't."""
-    ignored = ignored_variables(provider, env)
-    configured = provider_key_check(provider, config, env)
-    if configured.status is Status.OK:
-        prompter.report("LLM provider", [*ignored, configured])
-        return True
-    prompter.report("LLM provider", ignored)
-    if not keychain_usable():
-        prompter.report(None, [_no_keychain(provider)])
-        return False
-    key = prompter.secret(f"{PROVIDER_NAMES[provider]} API key (input is hidden)").strip()
-    if key:
-        register_secret(provider_account(provider), key)  # verifying it may echo it (ADR-0014)
-    if not key:
-        detail = "no key entered; run `vante setup` again to enter one"
-        prompter.report(None, [Check(name=provider, status=Status.FAILED, detail=detail)])
-        return False
-    if verify:
-        from vante import llm  # loads LangChain, which only this step needs
+class _LlmStep:
+    """Setup's LLM step: one provider and the lead model when none is configured, a key for
+    each provider in use that has none, and the connection check if asked for (ADR-0028)."""
 
-        problem = llm.check_provider_key(provider, key, config)
-        if problem is not None:
-            detail = f"not stored: {problem}"
-            prompter.report(None, [Check(name=provider, status=Status.FAILED, detail=detail)])
-            return False
-    try:
-        store_provider_key(provider, key)
-    except keyring.errors.KeyringError:
-        prompter.report(None, [_no_keychain(provider)])
-        return False
-    checked = "the key works; stored" if verify else "stored without checking it (--no-verify)"
-    detail = f"{checked} in {keychain_entry(provider_account(provider))}"
-    prompter.report(None, [Check(name=provider, status=Status.OK, detail=detail)])
-    return True
+    def __init__(self, prompter: Prompter, path: Path, env: Mapping[str, str] | None) -> None:
+        self._prompter = prompter
+        self._path = path
+        self._env = env
+        self._checks: list[Check] = []
+        self._entered: dict[str, str] = {}
+        """The keys typed this run, by alias; none is stored until the check, if any, ran."""
 
-
-def _no_keychain(provider: str) -> Check:
-    variable = provider_key_variable(provider)
-    if keychain_chains_a_file_keyring():
-        return Check(
-            name=provider,
-            status=Status.FAILED,
-            detail="your keyring chains a file keyring, such as one from keyrings.alt, that "
-            "could write the key to disk, so setup stored the key nowhere; set "
-            f"PYTHON_KEYRING_BACKEND to your OS keychain's backend, or set {variable} in your "
-            "environment instead",
+    def run(self, config: Config, *, test_llm: bool) -> bool:
+        configured = False
+        if config.models.lead is None:
+            if not self._guide(config):
+                self._prompter.report(None, self._checks)
+                return False
+            config = load_config(env=self._env)
+            configured = True
+        for alias in configured_providers(config):
+            provider = config.providers.get(alias)
+            if self._handled(alias) or provider is None or not provider.auth:
+                continue
+            if provider_key_source(alias, config, env=self._env) is None:
+                self._ask_key(alias, provider.base_url)
+        probes = {}
+        if test_llm or (
+            (configured or self._entered)
+            and self._prompter.confirm(
+                "Check the connection now? Setup sends each provider one GET of its models "
+                "list, never a prompt.",
+                default=False,
+            )
+        ):
+            probes = {
+                alias: probe_provider(alias, config, key=self._entered.get(alias))
+                for alias in configured_providers(config)
+                if alias in config.providers
+            }
+        for alias in configured_providers(config):
+            if alias in self._entered:
+                self._store(alias, config, probes.get(alias))
+            elif not self._handled(alias):
+                self._checks.append(provider_check(alias, config, self._env))
+        self._prompter.report(None, self._checks)
+        models = _models(self._prompter, config)
+        connection = [_probe_check(alias, result) for alias, result in probes.items()]
+        if connection:
+            self._prompter.report("Connection check", connection)
+        return (
+            models
+            and all(check.status is Status.OK for check in self._checks)
+            and all(check.status is not Status.FAILED for check in connection)
         )
-    return Check(
-        name=provider,
-        status=Status.FAILED,
-        detail=f"no usable OS keychain here, so setup stored the key nowhere; set {variable} "
-        "in your environment instead, for example in your shell profile",
-    )
+
+    def _handled(self, alias: str) -> bool:
+        """Whether setup already took a key for `alias` this run, or said why it couldn't."""
+        return alias in self._entered or any(check.name == alias for check in self._checks)
+
+    def _guide(self, config: Config) -> bool:
+        """Ask for one provider and the lead model and write them to the global config."""
+        prompter = self._prompter
+        prompter.say(
+            "No lead model is configured. Setup configures one provider and the model the lead "
+            f"agent uses, in {self._path}; add more providers and per-role models there "
+            "yourself."
+        )
+        alias = self._ask_alias()
+        existing = config.providers.get(alias)
+        if existing is None:
+            base_url = self._ask_base_url()
+            auth = prompter.confirm(
+                f"Does {base_url} need an API key?",
+                default=not is_loopback_url(base_url),
+            )
+            if auth:
+                self._ask_key(alias, base_url)
+        else:
+            source = setting_source(f"providers.{alias}.base_url", env=self._env)
+            prompter.say(f"Using the provider {alias} ({existing.base_url}) from {source}.")
+            base_url = None
+            if existing.auth and provider_key_source(alias, config, env=self._env) is None:
+                self._ask_key(alias, existing.base_url)
+            auth = existing.auth
+        lead = f"{alias}:{self._ask_model(alias)}"
+        try:
+            write_provider(self._path, alias, lead, base_url=base_url, auth=auth)
+        except SetupError as error:
+            self._checks.append(Check(name="config", status=Status.FAILED, detail=str(error)))
+            return False
+        what = "lead model" if base_url is None else f"provider {alias} and lead model"
+        detail = f"saved {what} {lead} to {self._path}"
+        self._checks.append(Check(name="config", status=Status.OK, detail=detail))
+        return True
+
+    def _ask_alias(self) -> str:
+        while True:
+            alias = self._prompter.ask("Provider name (for example openrouter or ollama)").strip()
+            if PROVIDER_ALIAS.fullmatch(alias):
+                return alias
+            self._prompter.say(
+                "A provider name starts with a lowercase letter and uses lowercase letters, "
+                "digits and single underscores, for example work_gateway."
+            )
+
+    def _ask_base_url(self) -> str:
+        while True:
+            answer = self._prompter.ask(
+                "API base URL, including its path prefix (for example https://openrouter.ai/api/v1)"
+            ).strip()
+            try:
+                base_url = normalize_base_url(answer)
+            except ValueError as error:
+                self._prompter.say(f"The base URL {error}.")
+                continue
+            if not is_plain_http_off_loopback(base_url):
+                return base_url
+            self._prompter.say(
+                "Plain http:// is allowed only to localhost or a loopback address; use "
+                f"https://, or define the provider in {self._path} yourself with "
+                "allow_insecure = true."
+            )
+
+    def _ask_model(self, alias: str) -> str:
+        while True:
+            model = self._prompter.ask(
+                f"Model ID for the lead agent, exactly as {alias} names it"
+            ).strip()
+            try:
+                parse_model_reference(f"{alias}:{model}")
+            except ValueError:
+                self._prompter.say("A model ID can't be empty or contain spaces.")
+                continue
+            return model
+
+    def _ask_key(self, alias: str, base_url: str) -> None:
+        """Ask for `alias`'s key and keep it for storing, or say why setup can't take one."""
+        if not keychain_usable():
+            self._checks.append(_no_keychain(alias))
+            return
+        question = f"API key for provider {alias} ({base_url}) (input is hidden)"
+        key = self._prompter.secret(question).strip()
+        if not key:
+            detail = "no key entered; run `vante setup` again to enter one"
+            self._checks.append(Check(name=alias, status=Status.FAILED, detail=detail))
+            return
+        register_secret(provider_key_path(alias), key)  # checking it may echo it (ADR-0014)
+        self._entered[alias] = key
+
+    def _store(self, alias: str, config: Config, probe: ProbeResult | None) -> None:
+        """Store the key typed for `alias`; if the endpoint refused it, only when the analyst
+        keeps it anyway, for example for a server whose keys aren't set up yet."""
+        refused = probe is not None and probe.status is ProbeStatus.AUTH_REJECTED
+        if refused and not self._prompter.confirm(
+            f"{alias} refused the key. Keep the key anyway?", default=False
+        ):
+            detail = (
+                "key not stored: the endpoint refused it; run `vante setup` again to enter another"
+            )
+            self._checks.append(Check(name=alias, status=Status.FAILED, detail=detail))
+            return
+        base_url = config.providers[alias].base_url
+        try:
+            store_provider_key(alias, base_url, self._entered[alias])
+        except keyring.errors.KeyringError:
+            self._checks.append(_no_keychain(alias))
+            return
+        detail = f"key stored in {keychain_entry(provider_account(alias, base_url))}"
+        if refused:
+            detail += " although the endpoint refused it"
+        status = Status.WARNING if refused else Status.OK
+        self._checks.append(Check(name=alias, status=status, detail=detail))
 
 
-def _models(prompter: Prompter, path: Path) -> bool:
-    title = "Global config"
-    try:
-        written = write_default_models(path)
-    except (SetupError, OSError) as error:
-        prompter.report(title, [Check(name="models", status=Status.FAILED, detail=str(error))])
-        return False
-    if not written:
-        detail = f"{path} names a model for every role"
-    else:
-        detail = f"wrote the defaults for {_join(written)} to {path}"
-    prompter.report(title, [Check(name="models", status=Status.OK, detail=detail)])
-    return True
+def _probe_check(alias: str, result: ProbeResult) -> Check:
+    """What the connection check found; setup saved the settings whatever it found."""
+    check = probe_check(alias, result)
+    if result.status is ProbeStatus.UNREACHABLE:
+        return replace(
+            check,
+            status=Status.WARNING,
+            detail=f"{check.detail}; setup saved the settings anyway; run `vante doctor "
+            "--test-llm` once the endpoint is up",
+        )
+    if result.status is ProbeStatus.REFUSED:
+        return replace(check, detail=f"{check.detail}; setup saved the settings anyway")
+    return check
 
 
-def write_default_models(path: Path) -> tuple[str, ...]:
-    """Add the default model of every role `path`'s ``[models]`` doesn't name, and return
-    those roles. Leaves everything already in the file as it is, comments included.
+def write_provider(
+    path: Path, alias: str, lead: str, *, base_url: str | None = None, auth: bool = True
+) -> None:
+    """Set ``[models] lead`` to `lead` in the config file `path` and, given a `base_url`,
+    define ``[providers.<alias>]`` there. Leaves everything else in the file as it is,
+    comments included.
 
-    Raises `SetupError` when the file can't take them without changing what it says.
+    Raises `SetupError` when the file can't take them without changing what else it says.
     """
     path = path.resolve()
     text = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -289,33 +430,40 @@ def write_default_models(path: Path) -> tuple[str, ...]:
         document = tomlkit.parse(text)
     except (tomllib.TOMLDecodeError, tomlkit.exceptions.ParseError) as error:
         raise SetupError(f"{path} isn't valid TOML: {error}") from None
-    models = document.get("models")
-    if models is None:
-        models = tomlkit.table()
-        document["models"] = models
-    if not isinstance(models, MutableMapping):
-        raise SetupError(f"{path}: models isn't a table")
-    defaults = ModelsSettings()
-    missing = tuple(role.value for role in ModelRole if role.value not in models)
-    if not missing:
-        return ()
-    for role in missing:
-        models[role] = defaults.for_role(ModelRole(role))
-    updated = tomlkit.dumps(document)
-    expected = {
-        **before,
-        "models": {
-            **before.get("models", {}),
-            **{r: defaults.for_role(ModelRole(r)) for r in missing},
-        },
-    }
+    expected = copy.deepcopy(before)
+    wanted = ['[models] lead = "' + lead + '"']
+    entry = {"base_url": base_url} if auth else {"base_url": base_url, "auth": False}
+    if base_url is not None:
+        expected.setdefault("providers", {})[alias] = entry
+        wanted.insert(0, f"[providers.{alias}] with base_url = {base_url!r}")
+    expected.setdefault("models", {})["lead"] = lead
+    refusal = SetupError(
+        f"vante can't write to {path} without changing what else it says; add "
+        f"{' and '.join(wanted)} yourself"
+    )
+    try:
+        if base_url is not None:
+            _table(document, "providers", super_table=True)[alias] = tomlkit.item(entry)
+        _table(document, "models")["lead"] = lead
+        updated = tomlkit.dumps(document)
+    except (ValueError, TypeError, tomlkit.exceptions.TOMLKitError):
+        # tomlkit can't put a table where the file has something else, such as an inline table.
+        raise refusal from None
     if tomllib.loads(updated) != expected:
-        raise SetupError(
-            f"vante can't add the default models to {path} without changing what else it says; "
-            f"add {_join(missing)} under [models] yourself"
-        )
+        raise refusal
     _replace(path, updated)
-    return missing
+
+
+def _table(
+    document: tomlkit.TOMLDocument, key: str, *, super_table: bool = False
+) -> MutableMapping[str, Any]:
+    table = document.get(key)
+    if table is None:
+        table = tomlkit.table(is_super_table=super_table)
+        document[key] = table
+    if not isinstance(table, MutableMapping):
+        raise TypeError(f"{key} isn't a table")
+    return table
 
 
 def _replace(path: Path, text: str) -> None:
@@ -333,7 +481,32 @@ def _replace(path: Path, text: str) -> None:
         raise
 
 
-def _join(items: Sequence[str]) -> str:
-    if len(items) == 1:
-        return items[0]
-    return f"{', '.join(items[:-1])} and {items[-1]}"
+def _no_keychain(alias: str) -> Check:
+    variable = provider_key_variable(alias)
+    if keychain_chains_a_file_keyring():
+        return Check(
+            name=alias,
+            status=Status.FAILED,
+            detail="your keyring chains a file keyring, such as one from keyrings.alt, that "
+            "could write the key to disk, so setup stored the key nowhere; set "
+            f"PYTHON_KEYRING_BACKEND to your OS keychain's backend, or set {variable} in your "
+            "environment instead",
+        )
+    return Check(
+        name=alias,
+        status=Status.FAILED,
+        detail=f"no usable OS keychain here, so setup stored the key nowhere; set {variable} "
+        "in your environment instead, for example in your shell profile",
+    )
+
+
+def _models(prompter: Prompter, config: Config) -> bool:
+    """Show each role's effective model, and whether a lead model is configured."""
+    title = "Models"
+    try:
+        roles = ", ".join(f"{role} {config.models.for_role(role)}" for role in ModelRole)
+    except ConfigError as error:
+        prompter.report(title, [Check(name="models", status=Status.FAILED, detail=str(error))])
+        return False
+    prompter.report(title, [Check(name="models", status=Status.OK, detail=roles)])
+    return True

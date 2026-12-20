@@ -258,6 +258,11 @@ class AuditEntry:
     details: dict[str, JsonValue] = field(default_factory=dict, hash=False)
 
 
+def is_token_count(value: object) -> bool:
+    """Whether `value` is a token count a usage record can hold: a non-negative integer."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UsageRecord:
     """One LLM call's token counts recorded against an investigation and optional lead."""
@@ -268,8 +273,15 @@ class UsageRecord:
     lead: VanteId | None
     role: str
     model: str
-    input_tokens: int
-    output_tokens: int
+    """The configured model the call was sent to."""
+    returned_model: str | None
+    """The model the provider reported answering with, or `None` if it reported none."""
+    endpoint: str | None
+    """The provider's normalized ``base_url`` the call went to; `None` when not recorded."""
+    input_tokens: int | None
+    """`None` when the provider didn't report the count (unknown, not zero)."""
+    output_tokens: int | None
+    """`None` when the provider didn't report the count (unknown, not zero)."""
 
 
 @dataclass(frozen=True, slots=True)

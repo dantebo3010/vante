@@ -25,7 +25,8 @@ from vante.adapters.registry import (
     RegisteredAdapter,
     Registry,
 )
-from vante.config import DIRECT, Config
+from vante.approvals import ApprovalError, Clearance, ProviderGate, trusted_providers
+from vante.config import DIRECT, Config, ModelRole, define_provider_advice, lead_model_advice
 from vante.container_runner import (
     Completed,
     ContainerCli,
@@ -49,8 +50,6 @@ from vante.egress import (
 )
 from vante.keys import (
     KEYRING_SERVICE,
-    PROVIDER_ENDPOINTS,
-    PROVIDER_NAMES,
     IgnoredVariable,
     adapter_key,
     configured_providers,
@@ -58,8 +57,9 @@ from vante.keys import (
     keyring_account,
     provider_key_advice,
     provider_key_source,
-    provider_key_variable,
 )
+from vante.llm_transport import ProbeResult, ProbeStatus, probe_provider
+from vante.providers import transport_description
 from vante.specialists import (
     AdapterState,
     Specialist,
@@ -106,6 +106,8 @@ class Report:
     llm: tuple[Check, ...]
     adapters: tuple[Check, ...]
     specialists: tuple[Check, ...] = ()
+    llm_connection: tuple[Check, ...] = ()
+    """What probing each provider in use found; empty unless asked for (``--test-llm``)."""
 
     @property
     def ok(self) -> bool:
@@ -119,6 +121,7 @@ class Report:
                 *self.egress,
                 *self.leftovers,
                 *self.llm,
+                *self.llm_connection,
                 *self.adapters,
                 *self.specialists,
             )
@@ -135,6 +138,7 @@ async def diagnose(
     env: Mapping[str, str] | None = None,
     specialists: Mapping[str, Specialist] | None = None,
     source: SettingSource | None = None,
+    test_llm: bool = False,
 ) -> Report:
     """Check what can run here under `config`, and remove the stale leftovers of earlier runs.
 
@@ -142,6 +146,9 @@ async def diagnose(
     network proxies are checked over, and `env` the process environment; both are the real
     ones when `None`, and tests pass fakes. `specialists` defaults to the built-in specialists
     validated against `registry`; `source` names the config layer that set a key, for messages.
+
+    Nothing here talks to an LLM provider unless `test_llm` is set: then each defined provider
+    the roles use gets one `probe_provider` request, a GET of its models list (ADR-0028).
     """
     runtime = await check_runtime(cli, Path(config.container.cli).name)
     egress = {adapter.name: resolve_egress(config, adapter.name) for adapter in registry}
@@ -165,7 +172,10 @@ async def diagnose(
     leftovers = await _leftovers(cli, project, runtime_usable=runtime.usable)
     mount = await _mount_check(cli, config, project, runtime, registry, present)
     selected = {config.egress.profile, *config.egress.adapters.values()}
-    used = {chosen.profile for chosen in egress.values()} | {config.llm.egress}
+    llm_proxied = _llm_egress_used(config)
+    used = {chosen.profile for chosen in egress.values()} | (
+        {config.llm.egress} if llm_proxied else set()
+    )
     used_by_containers = {
         egress[adapter.name].profile
         for adapter in registry
@@ -214,18 +224,18 @@ async def diagnose(
         egress=tuple(profile.check for profile in profiles),
         leftovers=leftovers,
         llm=(
-            _llm_egress(found),
-            *(
-                check
-                for provider in configured_providers(config)
-                for check in (
-                    *ignored_variables(provider, env),
-                    provider_key_check(provider, config, env),
-                )
-            ),
+            _llm_egress(found) if llm_proxied else _llm_egress_unused(config),
+            *model_checks(config, source),
+            *(provider_check(alias, config, env) for alias in configured_providers(config)),
+            *ignored_variables(env),
         ),
         adapters=adapters,
         specialists=tuple(_specialist_check(cap) for cap in capabilities),
+        llm_connection=tuple(
+            _connection_check(alias, config, project)
+            for alias in configured_providers(config)
+            if test_llm and alias in config.providers
+        ),
     )
 
 
@@ -308,6 +318,22 @@ class _CheckedCli:
         progress: Callable[[str], None] | None = None,
     ) -> None:
         raise AssertionError("specialist_capabilities never pulls images")
+
+
+def _llm_egress_used(config: Config) -> bool:
+    """Whether LLM requests may take ``llm.egress``: unless every provider the roles use is
+    defined and on the loopback, which is reached directly (ADR-0028)."""
+    used = [config.providers.get(alias) for alias in configured_providers(config)]
+    return not used or any(provider is None or not provider.is_loopback for provider in used)
+
+
+def _llm_egress_unused(config: Config) -> Check:
+    return Check(
+        name="egress",
+        status=Status.SKIPPED,
+        detail=f"{config.llm.egress}: not used; every provider in use is on this machine and is "
+        "reached directly",
+    )
 
 
 def _llm_egress(found: "_Found") -> Check:
@@ -708,17 +734,17 @@ async def _image_check(cli: ContainerCli, name: str, image: PinnedImage, *, need
     )
 
 
-def ignored_variables(provider: str, env: Mapping[str, str] | None = None) -> tuple[Check, ...]:
-    """A warning for each variable of `provider`'s SDK that is set, since vante ignores it."""
-    name = PROVIDER_NAMES[provider]
+def ignored_variables(env: Mapping[str, str] | None = None) -> tuple[Check, ...]:
+    """A warning for each OpenAI SDK or LangChain variable that is set, since vante ignores it."""
     replacements = {
-        IgnoredVariable.KEY: f"vante's {name} key comes only from "
-        f"{provider_key_variable(provider)}, the global config or the OS keychain",
-        IgnoredVariable.ENDPOINT: f"vante's {name} calls go only to {PROVIDER_ENDPOINTS[provider]}",
-        IgnoredVariable.PROXY: f"vante's {name} calls go out through the egress profile "
-        "llm.egress names in the global config",
+        IgnoredVariable.KEY: "a provider's key comes only from VANTE_PROVIDERS__<NAME>__API_KEY, "
+        "the global config or the OS keychain",
+        IgnoredVariable.ENDPOINT: "LLM calls go only to each provider's base_url",
+        IgnoredVariable.PROXY: "LLM calls to a remote provider go out through the egress "
+        "profile llm.egress names in the global config",
+        IgnoredVariable.ROUTING: "vante sends no organization, project or extra headers",
     }
-    ignored = ignored_variables_in(provider, os.environ if env is None else env)
+    ignored = ignored_variables_in(os.environ if env is None else env)
     return tuple(
         Check(
             name=variable,
@@ -729,23 +755,101 @@ def ignored_variables(provider: str, env: Mapping[str, str] | None = None) -> tu
     )
 
 
-def provider_key_check(
-    provider: str, config: Config, env: Mapping[str, str] | None = None
-) -> Check:
-    """Whether `provider`'s API key resolves under `config`, and from where; never the key.
+def model_checks(config: Config, source: SettingSource | None = None) -> tuple[Check, ...]:
+    """The effective model of each role and the config layer that sets it, offline.
+
+    A missing ``lead`` is a warning, not a failure: commands that run no LLM work without one,
+    and only sessions need it. `source` names the layer that sets a key, if given.
+    """
+    lead = config.models.lead
+    if lead is None:
+        detail = "no lead model is configured, so sessions can't start; " + lead_model_advice()
+        return (Check(name="models.lead", status=Status.WARNING, detail=detail),)
+    checks = []
+    for role in ModelRole:
+        explicit = config.models.explicit(role)
+        if explicit is None:
+            detail = f"{lead}, the lead model"
+        else:
+            layer = None if source is None else source(f"models.{role.value}")
+            detail = explicit if layer is None else f"{explicit}, from {layer}"
+        checks.append(Check(name=f"models.{role.value}", status=Status.OK, detail=detail))
+    return tuple(checks)
+
+
+_PROBE_STATUSES = {
+    ProbeStatus.CONNECTED: Status.OK,
+    ProbeStatus.INCONCLUSIVE: Status.WARNING,
+    ProbeStatus.AUTH_REJECTED: Status.FAILED,
+    ProbeStatus.UNREACHABLE: Status.FAILED,
+    ProbeStatus.REFUSED: Status.FAILED,
+}
+
+
+def _connection_check(alias: str, config: Config, project: Path | None) -> Check:
+    """Probe `alias` only when it may receive requests: a trusted provider, or one approved
+    for `project`. Doctor never asks, so it reports any other provider instead of probing it
+    (ADR-0028)."""
+    endpoint = config.providers[alias].base_url
+    trusted = trusted_providers(config)
+    try:
+        cleared = (alias, endpoint) in trusted or (
+            project is not None
+            and ProviderGate(project, trusted=trusted).clearance(alias, endpoint)
+            is Clearance.APPROVED
+        )
+    except ApprovalError as error:
+        return Check(name=alias, status=Status.WARNING, detail=f"not probed: {error}")
+    if not cleared:
+        return Check(
+            name=alias,
+            status=Status.WARNING,
+            detail="not probed: needs approval for this project; run `vante providers approve "
+            f"{alias}` first",
+        )
+    return probe_check(alias, probe_provider(alias, config))
+
+
+def probe_check(alias: str, result: ProbeResult) -> Check:
+    """What probing `alias` found, without claiming more than HTTP connectivity."""
+    detail = result.detail
+    if result.status is ProbeStatus.CONNECTED:
+        detail += (
+            ": the endpoint is reachable over HTTP; that doesn't show that a model is available "
+            "or supports tool calling"
+        )
+    return Check(name=alias, status=_PROBE_STATUSES[result.status], detail=detail)
+
+
+def provider_check(alias: str, config: Config, env: Mapping[str, str] | None = None) -> Check:
+    """Whether provider `alias` is defined and has the key it needs, its endpoint and how its
+    requests travel, offline; never the key.
 
     A missing key is a warning, not a failure: adapters and the ``dev`` commands run without
     one, and only sessions need it.
     """
-    source = provider_key_source(provider, config, env=env)
-    if source is None:
+    provider = config.providers.get(alias)
+    if provider is None:
         return Check(
-            name=provider,
+            name=alias,
             status=Status.WARNING,
-            detail="no key is configured, so sessions can't start; "
-            + provider_key_advice(provider),
+            detail=f"no provider is named {alias}, so sessions can't start; "
+            + define_provider_advice(alias),
         )
-    return Check(name=provider, status=Status.OK, detail=f"a key is configured, from {source}")
+    auth = "without authentication"
+    if provider.auth:
+        source = provider_key_source(alias, config, env=env)
+        if source is None:
+            return Check(
+                name=alias,
+                status=Status.WARNING,
+                detail="no key is configured, so sessions can't start; "
+                + provider_key_advice(alias),
+            )
+        auth = f"key from {source}"
+    streaming = "" if provider.streaming else "; streaming off"
+    detail = f"{provider.base_url}, {transport_description(provider, config)}; {auth}{streaming}"
+    return Check(name=alias, status=Status.OK, detail=detail)
 
 
 def _missing_key(name: str) -> str:

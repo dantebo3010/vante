@@ -336,17 +336,17 @@ class BottomPanel:
             self._reading = False
             self._showing_shortcuts = False
 
-    async def ask(self, question: str, *, default: bool) -> bool:
+    async def ask(self, question: str, *, default: bool, drop_typeahead: bool = False) -> bool:
         """Ask a yes/no question in place of the input, then restore the draft.
 
         Enter gives `default` and Ctrl-C answers no. Raises `EOFError` on Ctrl-D, which each
-        caller interprets. When Enter would consent, keys typed before the question was
-        visible are dropped.
+        caller interprets. When Enter would consent, or `drop_typeahead` is set because the
+        answer grants consent, keys typed before the question was visible are dropped.
         """
         self._question = question
         self._answer.buffer.reset()
         self._app.layout.focus(self._answer.window)
-        if default:
+        if default or drop_typeahead:
             clear_typeahead(self._app.input)
             self._app.after_render += _discard_pending_keys
         try:

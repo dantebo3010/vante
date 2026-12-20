@@ -6,13 +6,18 @@ import os
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import httpx
 import pytest
 from fake_containers import FakeContainerCli, jsonl
-from fake_llm import ScriptedCall, ScriptedChatModel, ScriptedTurn
-from langchain_core.messages import AIMessage, ToolMessage
+from fake_llm import FAKE_LEAD, RecordedCall, ScriptedCall, ScriptedChatModel, ScriptedTurn
+from fake_provider import FakeEndpoint, Reply
+from fake_provider import ToolCall as ProviderToolCall
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.exceptions import ContextOverflowError
+from langchain_core.messages import AIMessage, BaseMessage, InvalidToolCall, ToolMessage
+from langchain_core.outputs import ChatResult
 from test_adapters_dns import RESOLVER, replay_fixtures
 
 from vante import llm
@@ -23,7 +28,7 @@ from vante.agents import observe_thinking
 from vante.agents.checkpoints import open_checkpointer
 from vante.agents.specialist import run_specialist, thread_id
 from vante.config import Config, ModelRole, load_config
-from vante.project import init_project, new_investigation
+from vante.project import CHECKPOINTS_NAME, init_project, new_investigation
 from vante.redaction import sync_redactor
 from vante.schema import (
     AdapterInfo,
@@ -63,6 +68,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("VANTE_DNS__RESOLVER", RESOLVER)
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 @pytest.fixture
@@ -88,6 +94,7 @@ def install_model(
     factory: Callable[[ModelRole, Config, str], ScriptedChatModel],
 ) -> None:
     monkeypatch.setattr(llm, "test_chat_model", factory)
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 async def create_running_lead(
@@ -141,8 +148,8 @@ async def test_specialist_runs_dns_and_subfinder_queries_graph_and_finishes_with
     )
     seen_models: list[tuple[ModelRole, str]] = []
 
-    def factory(role: ModelRole, config: Config, model_spec: str) -> ScriptedChatModel:
-        seen_models.append((role, model_spec))
+    def factory(role: ModelRole, config: Config, model_reference: str) -> ScriptedChatModel:
+        seen_models.append((role, model_reference))
         return fake
 
     install_model(monkeypatch, factory)
@@ -169,7 +176,7 @@ async def test_specialist_runs_dns_and_subfinder_queries_graph_and_finishes_with
         assert outcome.report == "Mapped example.com via dns and subfinder."
         assert outcome.error is None
         assert fake.exhausted
-        assert seen_models == [(ModelRole.SPECIALIST, config.models.specialist)]
+        assert seen_models == [(ModelRole.SPECIALIST, FAKE_LEAD)]
 
         # Specialists have graph tools, run_adapter and finish, and NO propose_lead.
         bound = set(fake.calls[0].tool_names)
@@ -196,7 +203,7 @@ async def test_specialist_runs_dns_and_subfinder_queries_graph_and_finishes_with
         assert len(usage) == 4
         assert all(row.lead == lead.id for row in usage)
         assert all(row.role == "specialist" for row in usage)
-        assert all(row.model == config.models.specialist for row in usage)
+        assert all(row.model == FAKE_LEAD for row in usage)
         assert [(row.input_tokens, row.output_tokens) for row in usage] == [
             (100, 20),
             (150, 25),
@@ -219,8 +226,8 @@ async def test_specialist_front_matter_model_override_is_used_and_recorded_in_us
     )
     seen: list[str] = []
 
-    def factory(role: ModelRole, config: Config, model_spec: str) -> ScriptedChatModel:
-        seen.append(model_spec)
+    def factory(role: ModelRole, config: Config, model_reference: str) -> ScriptedChatModel:
+        seen.append(model_reference)
         return fake
 
     install_model(monkeypatch, factory)
@@ -689,37 +696,437 @@ async def test_interrupted_thread_resumes_from_newest_checkpoint_without_danglin
     assert any(isinstance(m, ToolMessage) and m.name == "find_entities" for m in resumed_messages)
 
 
-async def test_specialist_thinking_is_scoped_to_its_lead(
-    project: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("returned", "tokens", "expected"),
+    [
+        pytest.param("gpt-6-2026-11-01", (0, 7), ("gpt-6-2026-11-01", 0, 7), id="reported"),
+        pytest.param(None, (None, None), (None, None, None), id="not-reported"),
+    ],
+)
+async def test_usage_records_configured_and_returned_model_and_unknown_counts(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    returned: str | None,
+    tokens: tuple[int | None, int | None],
+    expected: tuple[str | None, int | None, int | None],
 ) -> None:
-    monkeypatch.setenv("VANTE_THINKING__SPECIALIST", "low")
-    config = load_config(project_dir=project)
-    reg = fixture_registry()
-    containers = FakeContainerCli()
-    caps = await specialist_capabilities(config, reg, containers)
+    input_tokens, output_tokens = tokens
     fake = ScriptedChatModel(
+        model_name=returned,
         script=[
-            AIMessage(
-                content=[{"type": "thinking", "thinking": "checking", "signature": "hidden"}],
-                tool_calls=[{"name": "finish", "args": {"report": "Done"}, "id": "finish1"}],
+            ScriptedTurn(
+                tool_calls=(ScriptedCall("finish", {"report": "Done."}),),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             )
-        ]
+        ],
     )
     install_model(monkeypatch, lambda *_: fake)
-    events: list[tuple[str, str | None]] = []
+    reg = fixture_registry()
+    containers = FakeContainerCli(stdout=FOUND_WWW)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, containers)
+
     async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
         lead = await create_running_lead(store)
-        with observe_thinking(lambda source, text, seconds: events.append((source, text))):
-            result = await run_specialist(
+        outcome = await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=containers,
+            transport=dns_transport(),
+        )
+        [row] = await store.list_usage("acme")
+
+    assert outcome.succeeded
+    assert row.model == FAKE_LEAD
+    assert row.lead == lead.id
+    assert row.role == "specialist"
+    assert (row.returned_model, row.input_tokens, row.output_tokens) == expected
+
+
+async def _run_with(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake: ScriptedChatModel,
+    *,
+    max_steps: int | None = None,
+) -> tuple[Any, Lead, FakeContainerCli, list[Any]]:
+    install_model(monkeypatch, lambda *_: fake)
+    reg = fixture_registry()
+    containers = FakeContainerCli(stdout=FOUND_WWW)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    specialists = None
+    if max_steps is not None:
+        specialists = {
+            "infra-mapper": Specialist(
+                name="infra-mapper",
+                description="Short leash",
+                accepts=frozenset({EntityType.DOMAIN}),
+                adapters=("dns",),
+                max_steps=max_steps,
+                prompt="Short leash.",
+            )
+        }
+    [caps] = await specialist_capabilities(config, reg, containers, specialists=specialists)
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        lead = await create_running_lead(store)
+        outcome = await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=containers,
+            transport=dns_transport(),
+        )
+        lead = await store.get_lead(lead.id)
+        usage = await store.list_usage("acme")
+    return outcome, lead, containers, usage
+
+
+async def test_invalid_tool_call_runs_nothing_and_gets_one_corrective_turn(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = ScriptedChatModel(
+        script=[
+            ScriptedTurn(
+                tool_calls=(
+                    ScriptedCall("run_adapter", {"name": "dns", "entity_ids": ["e1"]}, id="ok"),
+                    ScriptedCall("launch_scan", {"target": "e1"}, id="unknown"),
+                )
+            ),
+            ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Corrected."}),)),
+        ]
+    )
+
+    outcome, lead, containers, usage = await _run_with(project, monkeypatch, fake)
+
+    assert outcome.report == "Corrected."
+    # Neither the unknown tool nor its valid sibling ran.
+    assert containers.runs == []
+    assert lead.runs == ()
+    replies = {m.tool_call_id: m for m in fake.calls[1].messages if isinstance(m, ToolMessage)}
+    assert set(replies) == {"ok", "unknown"}
+    assert all(reply.status == "error" for reply in replies.values())
+    assert "launch_scan" in str(replies["unknown"].content)
+    assert "run_adapter" in str(replies["unknown"].content)  # names the real tools
+    assert "not run" in str(replies["ok"].content)
+    assert len(usage) == 2
+
+
+@pytest.mark.parametrize(
+    "bad_turn",
+    [
+        pytest.param(
+            ScriptedTurn(tool_calls=(ScriptedCall("run_adapter", {"name": "dns"}),)),
+            id="missing-argument",
+        ),
+        pytest.param(
+            ScriptedTurn(
+                tool_calls=(
+                    ScriptedCall("run_adapter", {"name": "dns", "entity_ids": ["e1"], "x": 1}),
+                )
+            ),
+            id="unknown-argument",
+        ),
+        pytest.param(
+            ScriptedTurn(
+                invalid_tool_calls=(
+                    InvalidToolCall(
+                        type="invalid_tool_call",
+                        name="run_adapter",
+                        args='{"name": "dns", "entity_ids": ["e1"',
+                        id="truncated",
+                        error="Expecting ',' delimiter",
+                    ),
+                )
+            ),
+            id="malformed-json",
+        ),
+    ],
+)
+async def test_second_invalid_tool_call_fails_the_lead_explicitly(
+    project: Path, monkeypatch: pytest.MonkeyPatch, bad_turn: ScriptedTurn
+) -> None:
+    fake = ScriptedChatModel(
+        script=[
+            bad_turn,
+            bad_turn,
+            ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "never"}),)),
+        ]
+    )
+
+    outcome, _lead, containers, usage = await _run_with(project, monkeypatch, fake)
+
+    assert not outcome.succeeded
+    assert outcome.error is not None
+    assert outcome.error.startswith("invalid tool call")
+    assert len(fake.calls) == 2
+    assert containers.runs == []
+    assert len(usage) == 2
+    # Every call the model made got an error reply, so the transcript stays valid.
+    second = fake.calls[1].messages
+    answered = {m.tool_call_id for m in second if isinstance(m, ToolMessage)}
+    asked = [m for m in second if isinstance(m, AIMessage)]
+    assert asked
+    for message in asked:
+        ids = [c["id"] for c in message.tool_calls] + [c["id"] for c in message.invalid_tool_calls]
+        assert len(ids) == len(set(ids))
+        assert set(ids) <= answered
+
+
+async def test_corrective_turn_counts_toward_the_step_limit(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = ScriptedChatModel(
+        script=[
+            ScriptedTurn(tool_calls=(ScriptedCall("launch_scan", {}),)),
+            ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "too late"}),)),
+        ]
+    )
+
+    outcome, _lead, _containers, usage = await _run_with(project, monkeypatch, fake, max_steps=1)
+
+    assert outcome.error == "step limit"
+    assert len(fake.calls) == 1
+    assert len(usage) == 1
+
+
+class _HangsAfterScript(ScriptedChatModel):
+    """Serves its script, then blocks until cancelled, like a provider that never answers."""
+
+    @override
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if self.exhausted:
+            self.calls.append(RecordedCall(messages=tuple(messages)))
+            await asyncio.Event().wait()
+        return await super()._agenerate(messages, stop, run_manager, **kwargs)
+
+
+async def test_interrupted_corrective_turn_resumes_with_the_rejected_reply_answered(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _HangsAfterScript(script=[ScriptedTurn(tool_calls=(ScriptedCall("launch_scan", {}),))])
+    install_model(monkeypatch, lambda *_: first)
+    reg = fixture_registry()
+    containers = FakeContainerCli(stdout=FOUND_WWW)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, containers)
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        lead = await create_running_lead(store)
+
+        def run() -> Any:
+            return run_specialist(
                 project=project,
                 store=store,
                 lead=lead,
-                capabilities=next(c for c in caps if c.specialist.name == lead.specialist),
+                capabilities=caps,
                 config=config,
                 checkpointer=checkpointer,
                 registry=reg,
                 containers=containers,
                 transport=dns_transport(),
             )
-        assert result.report == "Done"
-        assert events == [(str(lead.id), "checking"), (str(lead.id), None)]
+
+        task = asyncio.create_task(run())
+        while len(first.calls) < 2:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # The corrective turn on resume is invalid too, so the correction budget survived.
+        second = ScriptedChatModel(
+            script=[ScriptedTurn(tool_calls=(ScriptedCall("launch_scan", {}),))]
+        )
+        install_model(monkeypatch, lambda *_: second)
+        outcome = await run()
+
+    resumed = second.calls[0].messages
+    [rejected] = [m for m in resumed if isinstance(m, AIMessage)]
+    [reply] = [m for m in resumed if isinstance(m, ToolMessage)]
+    assert reply.tool_call_id == rejected.tool_calls[0]["id"]
+    assert reply.status == "error"
+    assert outcome.error is not None
+    assert outcome.error.startswith("invalid tool call")
+
+
+async def test_context_limit_error_fails_the_lead_with_advice(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = ScriptedChatModel(
+        script=[ContextOverflowError("This model's maximum context length is 8192 tokens.")]
+    )
+
+    outcome, _lead, _containers, _usage = await _run_with(project, monkeypatch, fake)
+
+    assert outcome.error is not None
+    assert "context window" in outcome.error
+    assert "larger context window" in outcome.error
+    assert "[models] specialist" in outcome.error
+
+
+async def test_tool_calls_without_unique_ids_get_their_own_ids_and_run(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Some servers omit tool call IDs or repeat them; the calls themselves are fine.
+    unnamed = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "find_entities", "args": {}, "id": None, "type": "tool_call"},
+            {"name": "find_entities", "args": {"type": "domain"}, "id": "dup", "type": "tool_call"},
+            {"name": "find_entities", "args": {"type": "ip"}, "id": "dup", "type": "tool_call"},
+        ],
+        usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    )
+    fake = ScriptedChatModel(
+        script=[unnamed, ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Ok."}),))]
+    )
+
+    outcome, _lead, _containers, _usage = await _run_with(project, monkeypatch, fake)
+
+    assert outcome.report == "Ok."
+    sent = fake.calls[1].messages
+    [asked] = [m for m in sent if isinstance(m, AIMessage)]
+    ids = [call["id"] for call in asked.tool_calls]
+    replies = [m for m in sent if isinstance(m, ToolMessage)]
+    assert len(set(ids)) == 3
+    assert None not in ids
+    assert sorted(r.tool_call_id for r in replies) == sorted(i for i in ids if i is not None)
+    assert all(r.status == "success" for r in replies)
+
+
+# Through a real provider: streamed or complete answers from an OpenAI-compatible endpoint
+
+PROVIDER = '[providers.gateway]\nbase_url = "https://gateway.example/v1"\nstreaming = {streaming}\n'
+
+
+async def _run_against(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: FakeEndpoint,
+    *,
+    streaming: bool,
+) -> tuple[Any, Lead, list[Any]]:
+    global_config = tmp_path / "xdg" / "vante" / "config.toml"
+    global_config.parent.mkdir(parents=True, exist_ok=True)
+    global_config.write_text(PROVIDER.format(streaming=str(streaming).lower()))
+    monkeypatch.setenv("VANTE_MODELS__LEAD", "gateway:big-model")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sk-gw-test")
+    reg = fixture_registry()
+    containers = FakeContainerCli(stdout=FOUND_WWW)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, containers)
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        lead = await create_running_lead(store)
+        outcome = await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=containers,
+            transport=dns_transport(),
+            llm_network=endpoint.network,
+        )
+        lead = await store.get_lead(lead.id)
+        usage = await store.list_usage("acme")
+    return outcome, lead, usage
+
+
+FINISH = ProviderToolCall("finish", json.dumps({"report": "Done."}), id="call_finish")
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "complete"])
+async def test_a_tool_call_cut_off_at_the_output_limit_is_rejected_not_repaired(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, streaming: bool
+) -> None:
+    cut_off = ProviderToolCall("run_adapter", '{"name": "dns", "entity_ids": ["e1"', id="call_cut")
+    endpoint = FakeEndpoint(
+        replies=[
+            Reply(text="", tool_calls=[cut_off], finish_reason="length"),
+            Reply(text="", tool_calls=[FINISH]),
+        ]
+    )
+
+    outcome, lead, usage = await _run_against(
+        project, monkeypatch, tmp_path, endpoint, streaming=streaming
+    )
+
+    assert outcome.report == "Done."
+    assert lead.runs == ()  # the truncated call never ran
+    [rejection] = [m for m in endpoint.bodies()[1]["messages"] if m["role"] == "tool"]
+    assert rejection["tool_call_id"] == "call_cut"
+    assert "not valid JSON" in rejection["content"]
+    assert [bool(body.get("stream")) for body in endpoint.bodies()] == [streaming] * 2
+    assert len(usage) == 2
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "complete"])
+@pytest.mark.parametrize(
+    ("model", "usage", "expected"),
+    [
+        pytest.param(
+            "big-model-2026-01",
+            {"prompt_tokens": 7, "completion_tokens": 0, "total_tokens": 7},
+            ("big-model-2026-01", 7, 0),
+            id="reported",
+        ),
+        pytest.param("", {"prompt_tokens": 7}, (None, 7, None), id="partly-reported"),
+        pytest.param("", None, (None, None, None), id="unreported"),
+    ],
+)
+async def test_usage_records_what_the_provider_reported_and_nothing_else(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    streaming: bool,
+    model: str,
+    usage: dict[str, int] | None,
+    expected: tuple[str | None, int | None, int | None],
+) -> None:
+    endpoint = FakeEndpoint(replies=[Reply(text="", tool_calls=[FINISH], model=model, usage=usage)])
+
+    outcome, _lead, rows = await _run_against(
+        project, monkeypatch, tmp_path, endpoint, streaming=streaming
+    )
+
+    assert outcome.report == "Done."
+    [row] = rows
+    assert row.model == "gateway:big-model"
+    assert (row.returned_model, row.input_tokens, row.output_tokens) == expected
+
+
+async def test_specialist_reasoning_is_shown_under_its_lead_and_left_out_of_checkpoints(
+    project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("VANTE_THINKING__SPECIALIST", "low")
+    endpoint = FakeEndpoint(replies=[Reply(text="", reasoning=["checking"], tool_calls=[FINISH])])
+    events: list[tuple[str, str | None]] = []
+
+    with observe_thinking(lambda source, text, seconds: events.append((source, text))):
+        outcome, lead, _ = await _run_against(
+            project, monkeypatch, tmp_path, endpoint, streaming=True
+        )
+
+    assert outcome.report == "Done."
+    assert events == [(str(lead.id), "checking"), (str(lead.id), None)]
+    assert endpoint.bodies()[0]["reasoning_effort"] == "low"
+    assert b"checking" not in (project / CHECKPOINTS_NAME).read_bytes()

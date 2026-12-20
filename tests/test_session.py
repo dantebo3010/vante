@@ -11,7 +11,7 @@ from typing import Any, override
 import httpx
 import pytest
 from fake_containers import DAEMON_DOWN, FakeContainerCli, jsonl
-from fake_llm import ScriptedCall, ScriptedChatModel, ScriptedTurn
+from fake_llm import FAKE_LEAD, ScriptedCall, ScriptedChatModel, ScriptedTurn
 from fake_terminal import PanelOutput, create_pipe_input
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
@@ -70,6 +70,7 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("VANTE_DNS__RESOLVER", RESOLVER)
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 def fixture_registry() -> Registry:
@@ -88,6 +89,7 @@ def install_model(
     factory: Callable[[ModelRole, Config, str], Any],
 ) -> None:
     monkeypatch.setattr(llm, "test_chat_model", factory)
+    monkeypatch.setenv("VANTE_MODELS__LEAD", FAKE_LEAD)
 
 
 def capture_console() -> tuple[Console, io.StringIO]:
@@ -170,13 +172,13 @@ async def test_session_opens_with_compact_header_and_keeps_detail_in_status(
             pipe.send_text("/status\n/quit\n")
             await asyncio.wait_for(task, 5)
 
-    assert "claude-sonnet-5-5 · acme · auto: off · 0 tokens" in output.text
+    assert f"{FAKE_LEAD} · acme · auto: off · 0 tokens" in output.text
     assert "0 running · 0 queued · 1 proposed lead · ? for shortcuts" in output.text
     out = buf.getvalue()
     header, detail = out.split("› /status")
     assert f"vante {__version__}" in header
     assert "acme" in header
-    assert "claude-sonnet-5-5" in header
+    assert FAKE_LEAD in header
     assert "Check external attack surface" in header
     assert "Seeds:" not in header
     assert "Specialists:" not in header
@@ -185,10 +187,8 @@ async def test_session_opens_with_compact_header_and_keeps_detail_in_status(
     assert "infra-mapper" in detail
     assert "1 proposed" in detail
     assert "  Found one domain." in out.splitlines()
-    assert (
-        "Check external attack surface\n\n› Which domains are known?\n\n● Looking up domains."
-        in header
-    )
+    # The header's last line is the models line; the chat message gets a blank line around it.
+    assert "\n\n› Which domains are known?\n\n● Looking up domains." in header
     assert model.calls[-1].messages[-1].type == "tool"
     assert "e1" in model.calls[-1].messages[-1].content
 
@@ -901,7 +901,8 @@ async def test_history_redacts_configured_secrets(
 ) -> None:
     install_model(monkeypatch, lambda *_: ScriptedChatModel(script=["Noted."]))
     api_key = "sk-ant-top-secret-history-token-987654"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     project = await setup_project(tmp_path)
     console, _ = capture_console()
 
@@ -927,7 +928,8 @@ async def test_failing_command_prints_redacted_error_and_keeps_session_alive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api_key = "sk-ant-command-failure-key-55555"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     project = await setup_project(tmp_path)
     console, buf = capture_console()
 
@@ -1080,7 +1082,8 @@ async def test_completions_refresh_after_background_lead_and_redact_metadata(
             Entity(type=EntityType.PERSON, value=f"Jane {api_key}"),
             evidence=ev,
         )
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
 
     fake = ScriptedChatModel(
         script=[
@@ -1140,7 +1143,8 @@ async def test_failed_background_task_is_reported_redacted_in_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api_key = "sk-ant-bg-failure-key-77777"
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", api_key)
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", api_key)
     project = await setup_project(tmp_path)
     fake = ScriptedChatModel(
         script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),))]
@@ -1462,7 +1466,8 @@ async def test_provider_error_is_redacted_and_commands_still_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sensitive-key")
     project = await setup_project(tmp_path)
 
     def fail(*_: Any) -> None:
@@ -1494,11 +1499,20 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
             return await super()._agenerate(*args, **kwargs)
 
     class ChatModel(ScriptedChatModel):
+        chatted: bool = False
+
         @override
         async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
-            if streaming.is_set():
+            if args[0][-1].content == "Follow up":
                 yield ChatGenerationChunk(message=AIMessageChunk(content="Follow-up answer."))
                 return
+            if self.chatted:  # the report turn: its scripted answer, in one chunk
+                result = await self._agenerate(*args, **kwargs)
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(content=result.generations[0].message.content)
+                )
+                return
+            self.chatted = True
             yield ChatGenerationChunk(message=AIMessageChunk(content="Chat "))
             streaming.set()
             await release.wait()
@@ -2071,7 +2085,8 @@ async def test_live_commands_and_queued_chat_preserve_draft(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sensitive-key")
     project = await setup_project(tmp_path)
     output = PanelOutput()
     console, buf = capture_console()
@@ -2213,7 +2228,8 @@ async def test_analyst_band_fills_terminal_and_redacts_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_color: str
 ) -> None:
     monkeypatch.setenv("NO_COLOR", no_color)
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sensitive-key")
     project = await setup_project(tmp_path)
     buf = io.StringIO()
     console = Console(file=buf, width=64, force_terminal=True, color_system="standard")
@@ -2239,7 +2255,8 @@ async def test_analyst_band_fills_terminal_and_redacts_input(
 async def test_reply_appends_complete_markdown_blocks_once_after_redaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("VANTE_PROVIDERS__ANTHROPIC__API_KEY", "sensitive-key")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("VANTE_PROVIDERS__GATEWAY__API_KEY", "sensitive-key")
     project = await setup_project(tmp_path)
     console, buf = capture_console()
     midway: list[str] = []
@@ -2281,19 +2298,19 @@ async def test_thinking_lives_only_in_panel(
     release = asyncio.Event()
 
     class ThinkingModel(ScriptedChatModel):
+        """Streams reasoning the way vante's provider model keeps it (`llm.REASONING`)."""
+
         @override
         async def _astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[ChatGenerationChunk]:
             yield ChatGenerationChunk(
                 message=AIMessageChunk(
-                    content=[{"type": "thinking", "index": 0, "thinking": "temporary notes"}]
+                    content="", additional_kwargs={llm.REASONING: "temporary notes"}
                 )
             )
             await release.wait()
             if end == "error":
                 raise RuntimeError("model failed")
-            yield ChatGenerationChunk(
-                message=AIMessageChunk(content=[{"type": "text", "index": 1, "text": "**Answer**"}])
-            )
+            yield ChatGenerationChunk(message=AIMessageChunk(content="**Answer**"))
 
     install_model(monkeypatch, lambda *_: ThinkingModel(script=[]))
     with create_pipe_input() as pipe:

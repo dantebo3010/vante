@@ -1,16 +1,19 @@
-"""Provider summaries live only for a model call. Signed tool history lives for a turn."""
+"""Reasoning text an endpoint returns lives only for one model call.
 
-from collections.abc import Awaitable, Callable, Generator, Sequence
-from contextlib import contextmanager, nullcontext
+When a role's thinking is on, its chat model keeps the reasoning an endpoint returns
+(`vante.llm.REASONING`). `ask_model` passes it, redacted, to the observer installed with
+`observe_thinking`, then takes it out of the reply, so checkpoints and later requests never
+hold it.
+"""
+
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from time import monotonic
-from typing import Any, cast
-from uuid import uuid4
 
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, message_chunk_to_message
-from langsmith import tracing_context
+from langchain_core.messages import AIMessage, AIMessageChunk
 
-from vante.agents._runtime import chunk_text
+from vante.llm import REASONING
 from vante.redaction import process_redactor
 
 type Observer = Callable[[str, str | None, int], None]
@@ -27,81 +30,39 @@ def observe_thinking(observer: Observer) -> Generator[None]:
         _observer.reset(token)
 
 
-def _summary(chunk: AIMessage) -> str:
-    """LangChain maps Anthropic thinking_delta and signature_delta to the same block type."""
-    if isinstance(chunk.content, str):
-        return ""
-    parts: list[str] = []
-    for block in chunk.content:
-        if isinstance(block, dict) and block.get("type") == "thinking":
-            text = block.get("thinking")
-            if isinstance(text, str):
-                parts.append(text)
-    return "".join(parts)
+class Thoughts:
+    """One model call's reasoning on its way to the observer, redacted even where a secret
+    spans deltas. `source` is ``lead`` or a lead ID; `None` shows nothing."""
+
+    def __init__(self, source: str | None) -> None:
+        self._source = source or ""
+        self._observer = _observer.get() if source is not None else None
+        self._redactor = process_redactor().text_stream()
+        self._started = monotonic()
+        self._last: float | None = None
+
+    def feed(self, message: AIMessage | AIMessageChunk) -> None:
+        if self._observer is None:
+            return
+        delta = message.additional_kwargs.get(REASONING)
+        if not isinstance(delta, str) or not delta:
+            return
+        self._last = monotonic()
+        if safe := self._redactor.feed(delta):
+            self._observer(self._source, safe, 0)
+
+    def close(self, *, completed: bool) -> None:
+        """End the call: the held-back tail if it `completed`, then the time spent thinking."""
+        if self._observer is None or self._last is None:
+            return
+        if completed and (tail := self._redactor.flush()):
+            self._observer(self._source, tail, 0)
+        self._observer(self._source, None, int(self._last - self._started))
 
 
-class ModelTurn:
-    """One graph run. Restore the original signed blocks only on the provider boundary."""
-
-    def __init__(self, source: str, enabled: bool) -> None:
-        self.source = source
-        self.enabled = enabled
-        self._originals: dict[str, AIMessage] = {}
-
-    async def invoke(
-        self,
-        model: Any,
-        messages: Sequence[BaseMessage],
-        emit: Callable[[str], Awaitable[None]] | None = None,
-    ) -> AIMessage:
-        if not self.enabled and emit is None:
-            return cast(AIMessage, await model.ainvoke(messages))
-
-        prompt = [self._originals.get(m.id or "", m) for m in messages]
-        observer = _observer.get() if self.enabled else None
-        redactor = process_redactor().text_stream()
-        started = monotonic()
-        last_thought: float | None = None
-        full: AIMessage | None = None
-        try:
-            # The provider callback would see the original summary before sanitization.
-            with tracing_context(enabled=False) if self.enabled else nullcontext():
-                config = {"callbacks": []} if self.enabled else None
-                async for chunk in model.astream(prompt, config=config):
-                    if not isinstance(chunk, AIMessage):
-                        continue
-                    if observer and (delta := _summary(chunk)):
-                        last_thought = monotonic()
-                        if safe := redactor.feed(delta):
-                            observer(self.source, safe, 0)
-                    if emit and (text := chunk_text(chunk)):
-                        await emit(text)
-                    full = chunk if full is None else cast(AIMessageChunk, full + chunk)
-            if observer and last_thought is not None and (tail := redactor.flush()):
-                observer(self.source, tail, 0)
-        finally:
-            if observer and last_thought is not None:
-                observer(self.source, None, int(last_thought - started))
-        if full is None:
-            raise ValueError("model returned no response")
-        if isinstance(full, AIMessageChunk):
-            full = cast(AIMessage, message_chunk_to_message(full))
-        if not self.enabled or not isinstance(full.content, list):
-            return full
-        # Signed blocks must be replayed intact within a tool loop. Omit the
-        # entire sequence from durable history so later turns never send edits.
-        content = [
-            block
-            for block in full.content
-            if not (
-                isinstance(block, dict)
-                and block.get("type") in ("thinking", "redacted_thinking", "reasoning")
-            )
-        ]
-        if not full.tool_calls:
-            self._originals.clear()
-        elif content != full.content:
-            key = full.id or str(uuid4())
-            self._originals[key] = full
-            return full.model_copy(update={"content": content, "id": key})
-        return full.model_copy(update={"content": content})
+def without_reasoning(message: AIMessage) -> AIMessage:
+    """`message` without the reasoning its model call returned."""
+    if REASONING not in message.additional_kwargs:
+        return message
+    kwargs = {k: v for k, v in message.additional_kwargs.items() if k != REASONING}
+    return message.model_copy(update={"additional_kwargs": kwargs})

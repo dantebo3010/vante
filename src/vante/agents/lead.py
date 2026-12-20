@@ -10,6 +10,9 @@ The lead agent has only read-only `AgentTools` graph queries and `propose_lead`:
 runs adapters or approves, dismisses or cancels leads. Every LLM call (chat turns, report
 turns and regenerating the brief) uses the `lead` model role and records usage with `lead`
 empty.
+
+A reply with an invalid tool call runs none of its calls; the model gets the errors and one
+corrective turn, and a second invalid reply in a row fails the turn with `LeadAgentError`.
 """
 
 import inspect
@@ -39,16 +42,21 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vante.agent_tools import OPEN_LEAD_STATES, AgentTools
 from vante.agents._runtime import (
+    OnText,
+    ask_model,
+    context_limit_advice,
+    deliver_text,
     finish_shielded,
     has_dangling_tool_calls,
+    is_context_limit_error,
     message_text,
     record_llm_usage,
     state_messages,
 )
+from vante.agents._tool_calls import check_tool_calls, corrective_update
 from vante.agents.langchain_tools import langchain_tools
-from vante.agents.thinking import ModelTurn
 from vante.blackboard import propose_lead as blackboard_propose_lead
-from vante.config import AutoApprovePolicy, Config, ModelRole
+from vante.config import AutoApprovePolicy, Config, ModelRole, model_endpoint
 from vante.llm import chat_model
 from vante.redaction import process_redactor, sync_redactor
 from vante.schema import IdKind, VanteId
@@ -75,7 +83,6 @@ _BRIEF_ENTITY_LIMIT = 50
 _BRIEF_OPEN_LEAD_LIMIT = 50
 
 type Policy = AutoApprovePolicy | Callable[[], AutoApprovePolicy]
-type OnText = Callable[[str], Awaitable[None] | None]
 type OnReport = Callable[[ReportTurnResult], Awaitable[None] | None]
 
 
@@ -114,6 +121,9 @@ class _LeadState:
     messages: Annotated[list[BaseMessage], add_messages]
     mode: str = "chat"
     generated_brief: str | None = None
+    corrections: int = 0
+    """Invalid replies in a row this turn; one corrective turn is allowed."""
+    tool_call_error: str | None = None
 
 
 def investigation_thread_id(investigation: str) -> str:
@@ -160,8 +170,7 @@ async def report_turn(
 
     sync_redactor(config)
     await store.get_investigation(investigation)
-    finished = await store.list_leads(investigation, state=(LeadState.DONE, LeadState.FAILED))
-    unreported = [lead for lead in finished if lead.reported_at is None]
+    unreported = await _unreported_leads(store, investigation)
     if not unreported:
         return None
     if on_reporting is not None:
@@ -179,7 +188,7 @@ async def report_turn(
             recorded=proposed_leads,
         ),
     ]
-    model_spec = config.models.for_role(ModelRole.LEAD)
+    model_reference = config.models.for_role(ModelRole.LEAD)
     base_model = chat_model(ModelRole.LEAD, config, network=llm_network)
     bound_model = base_model.bind_tools(tools)
     delivery_prompt = process_redactor().redact_text(_format_report_delivery(unreported))
@@ -190,8 +199,9 @@ async def report_turn(
         capabilities=capabilities,
         base_model=base_model,
         bound_model=bound_model,
-        turn=ModelTurn("lead", config.thinking.lead != "off"),
-        model_spec=model_spec,
+        model_reference=model_reference,
+        endpoint=model_endpoint(config, model_reference),
+        thought_source="lead" if config.thinking.is_on(ModelRole.LEAD) else None,
         tools=tools,
         checkpointer=checkpointer,
         max_messages=max_messages,
@@ -203,22 +213,8 @@ async def report_turn(
     run_config = await _prepare_thread_config(graph, checkpointer, tid)
     run_config["recursion_limit"] = _DEFAULT_RECURSION_LIMIT
 
-    try:
-        final_state = cast(
-            dict[str, Any],
-            await graph.ainvoke(
-                {
-                    "messages": [HumanMessage(content=delivery_prompt)],
-                    "mode": "report",
-                    "generated_brief": None,
-                },
-                config=run_config,
-            ),
-        )
-    except GraphRecursionError as error:
-        raise LeadAgentError(
-            f"lead agent exceeded the {_DEFAULT_RECURSION_LIMIT}-step recursion limit"
-        ) from error
+    final_state = await _run_turn(graph, delivery_prompt, "report", run_config, model_reference)
+    _raise_on_tool_call_error(final_state)
     summary = _final_reply_text(final_state)
     generated = final_state.get("generated_brief")
     if not isinstance(generated, str) or not generated.strip():
@@ -253,6 +249,17 @@ async def report_turn(
         return result
 
     return await finish_shielded(commit_and_notify())
+
+
+async def has_pending_reports(store: Store, investigation: str) -> bool:
+    """Whether `investigation` has done or failed leads whose reports the lead agent hasn't
+    taken yet, so a report turn would call the lead model."""
+    return bool(await _unreported_leads(store, investigation))
+
+
+async def _unreported_leads(store: Store, investigation: str) -> list[Lead]:
+    finished = await store.list_leads(investigation, state=(LeadState.DONE, LeadState.FAILED))
+    return [lead for lead in finished if lead.reported_at is None]
 
 
 async def chat_turn(
@@ -305,7 +312,7 @@ async def chat_turn(
             recorded=proposed_leads,
         ),
     ]
-    model_spec = config.models.for_role(ModelRole.LEAD)
+    model_reference = config.models.for_role(ModelRole.LEAD)
     base_model = chat_model(ModelRole.LEAD, config, network=llm_network)
     bound_model = base_model.bind_tools(tools)
     graph = _compile_graph(
@@ -314,8 +321,9 @@ async def chat_turn(
         capabilities=capabilities,
         base_model=base_model,
         bound_model=bound_model,
-        turn=ModelTurn("lead", config.thinking.lead != "off"),
-        model_spec=model_spec,
+        model_reference=model_reference,
+        endpoint=model_endpoint(config, model_reference),
+        thought_source="lead" if config.thinking.is_on(ModelRole.LEAD) else None,
         tools=tools,
         checkpointer=checkpointer,
         max_messages=max_messages,
@@ -329,14 +337,31 @@ async def chat_turn(
     run_config["recursion_limit"] = _DEFAULT_RECURSION_LIMIT
     safe_text = process_redactor().redact_text(text)
 
+    final_state = await _run_turn(graph, safe_text, "chat", run_config, model_reference)
+    _raise_on_tool_call_error(final_state)
+    reply = _final_reply_text(final_state)
+    return ChatTurnResult(
+        reply=reply,
+        delivered_report=delivered,
+        proposed_leads=tuple(proposed_leads),
+    )
+
+
+async def _run_turn(
+    graph: Any, text: str, mode: str, run_config: RunnableConfig, model_reference: str
+) -> dict[str, Any]:
+    """Run one turn that starts with the analyst's or vante's `text` and return the final
+    state, turning a runaway graph or a context-limit error into a `LeadAgentError`."""
     try:
-        final_state = cast(
+        return cast(
             dict[str, Any],
             await graph.ainvoke(
                 {
-                    "messages": [HumanMessage(content=safe_text)],
-                    "mode": "chat",
+                    "messages": [HumanMessage(content=text)],
+                    "mode": mode,
                     "generated_brief": None,
+                    "corrections": 0,
+                    "tool_call_error": None,
                 },
                 config=run_config,
             ),
@@ -345,12 +370,24 @@ async def chat_turn(
         raise LeadAgentError(
             f"lead agent exceeded the {_DEFAULT_RECURSION_LIMIT}-step recursion limit"
         ) from error
-    reply = _final_reply_text(final_state)
-    return ChatTurnResult(
-        reply=reply,
-        delivered_report=delivered,
-        proposed_leads=tuple(proposed_leads),
-    )
+    except Exception as error:
+        if is_context_limit_error(error):
+            raise LeadAgentError(context_limit_advice(ModelRole.LEAD, model_reference)) from error
+        raise
+
+
+async def _ask_lead_model(
+    model: Any,
+    messages: list[BaseMessage],
+    *,
+    on_text: OnText | None = None,
+    thought_source: str | None,
+) -> AIMessage:
+    """`ask_model`, failing the turn when the lead model returns nothing."""
+    response = await ask_model(model, messages, on_text=on_text, thought_source=thought_source)
+    if response is None:
+        raise LeadAgentError("lead model returned no response")
+    return response
 
 
 def _compile_graph(
@@ -360,8 +397,9 @@ def _compile_graph(
     capabilities: Sequence[SpecialistCapabilities],
     base_model: Any,
     bound_model: Any,
-    turn: ModelTurn,
-    model_spec: str,
+    model_reference: str,
+    endpoint: str | None,
+    thought_source: str | None,
     tools: Sequence[BaseTool],
     checkpointer: BaseCheckpointSaver[Any],
     max_messages: int,
@@ -379,31 +417,31 @@ def _compile_graph(
         recent = _trim_messages(state.messages, max_messages)
         prompt_messages: list[BaseMessage] = [SystemMessage(content=system_prompt), *recent]
 
+        shown: _ShownText | None = None
         if on_text is not None and state.mode == "chat":
-            response, did_stream, ended_nl = await _invoke_streaming(
-                turn,
-                bound_model,
-                prompt_messages,
-                on_text,
-                needs_separator=streamed_before and not ended_with_newline,
-            )
-            if did_stream:
-                if on_response_end is not None:
-                    on_response_end()
-                streamed_before = True
-                ended_with_newline = ended_nl
-        else:
-            response = await turn.invoke(bound_model, prompt_messages)
+            shown = _ShownText(on_text, separate=streamed_before and not ended_with_newline)
+        response = await _ask_lead_model(
+            bound_model,
+            prompt_messages,
+            on_text=shown.show if shown is not None else None,
+            thought_source=thought_source,
+        )
+        if shown is not None and shown.shown_any:
+            if on_response_end is not None:
+                on_response_end()
+            streamed_before = True
+            ended_with_newline = shown.ended_with_newline
 
         await record_llm_usage(
             store,
             investigation,
             role=ModelRole.LEAD,
-            model=model_spec,
+            model=model_reference,
+            endpoint=endpoint,
             message=response,
             lead=None,
         )
-        return {"messages": [response]}
+        return corrective_update(check_tool_calls(response, tools), state.corrections)
 
     async def tools_node(state: _LeadState) -> dict[str, Any]:
         result = await tool_node.ainvoke({"messages": state.messages})
@@ -414,12 +452,13 @@ def _compile_graph(
         prompt_messages = await _build_brief_messages(
             store, investigation, delivered_leads, summary
         )
-        response = await turn.invoke(base_model, prompt_messages)
+        response = await _ask_lead_model(base_model, prompt_messages, thought_source=thought_source)
         await record_llm_usage(
             store,
             investigation,
             role=ModelRole.LEAD,
-            model=model_spec,
+            model=model_reference,
+            endpoint=endpoint,
             message=response,
             lead=None,
         )
@@ -429,7 +468,11 @@ def _compile_graph(
         return {"generated_brief": regenerated}
 
     def after_model(state: _LeadState) -> str:
+        if state.tool_call_error is not None:
+            return END
         last = state.messages[-1]
+        if isinstance(last, ToolMessage):
+            return "model"  # the corrective turn after a rejected reply
         if isinstance(last, AIMessage) and last.tool_calls:
             return "tools"
         if state.mode == "report":
@@ -442,47 +485,30 @@ def _compile_graph(
     builder.add_node("brief", brief_node)
     builder.add_edge(START, "model")
     builder.add_conditional_edges(
-        "model", after_model, {"tools": "tools", "brief": "brief", END: END}
+        "model", after_model, {"model": "model", "tools": "tools", "brief": "brief", END: END}
     )
     builder.add_edge("tools", "model")
     builder.add_edge("brief", END)
     return builder.compile(checkpointer=checkpointer)
 
 
-async def _invoke_streaming(
-    turn: ModelTurn,
-    model: Any,
-    prompt_messages: Sequence[BaseMessage],
-    on_text: OnText,
-    *,
-    needs_separator: bool = False,
-) -> tuple[AIMessage, bool, bool]:
-    stream_redactor = process_redactor().text_stream()
-    emitted_any = False
-    ended_with_newline = False
-    pending_separator = needs_separator
+class _ShownText:
+    """Passes a reply's text on to `on_text`, after a newline when the previous reply's
+    shown text didn't end with one."""
 
-    async def emit(text: str) -> None:
-        nonlocal emitted_any, ended_with_newline, pending_separator
-        if not text:
-            return
-        if pending_separator:
-            pending_separator = False
-            sep_out = on_text("\n")
-            if inspect.isawaitable(sep_out):
-                await sep_out
-        out = on_text(text)
-        if inspect.isawaitable(out):
-            await out
-        emitted_any = True
-        ended_with_newline = text.endswith("\n")
+    def __init__(self, on_text: OnText, *, separate: bool) -> None:
+        self._on_text = on_text
+        self._separate = separate
+        self.shown_any = False
+        self.ended_with_newline = False
 
-    async def feed(delta: str) -> None:
-        await emit(stream_redactor.feed(delta))
-
-    message = await turn.invoke(model, prompt_messages, feed)
-    await emit(stream_redactor.flush())
-    return message, emitted_any, ended_with_newline
+    async def show(self, text: str) -> None:
+        if self._separate:
+            self._separate = False
+            await deliver_text(self._on_text, "\n")
+        await deliver_text(self._on_text, text)
+        self.shown_any = True
+        self.ended_with_newline = text.endswith("\n")
 
 
 async def _prepare_thread_config(
@@ -520,6 +546,14 @@ def _is_complete_turn(snapshot: StateSnapshot) -> bool:
     if not isinstance(last, AIMessage) or last.tool_calls:
         return False
     return not has_dangling_tool_calls(messages)
+
+
+def _raise_on_tool_call_error(state: dict[str, Any]) -> None:
+    """Fail the turn if its corrective turn was invalid too. The thread then ends in error
+    replies, not a complete turn, so the next turn continues from the last complete one."""
+    error = state.get("tool_call_error")
+    if isinstance(error, str):
+        raise LeadAgentError(error)
 
 
 def _trim_messages(messages: Sequence[BaseMessage], max_messages: int) -> list[BaseMessage]:

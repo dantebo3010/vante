@@ -28,6 +28,7 @@ CLI overrides map dotted key paths to values, for example ``{"dns.resolver": "ht
 A ``None`` value means the flag wasn't passed and is skipped.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -56,6 +57,7 @@ from pydantic import (
     ValidationError,
     field_serializer,
     field_validator,
+    model_validator,
 )
 from pydantic_core import ErrorDetails
 
@@ -65,6 +67,10 @@ ENV_PREFIX = "VANTE_"
 QUAD9_DOH = "https://dns.quad9.net/dns-query"
 
 HttpsUrl = Annotated[HttpUrl, UrlConstraints(allowed_schemes=["https"])]
+
+
+class ConfigError(Exception):
+    """A config source holds a key that isn't allowed there, or a value that isn't valid."""
 
 
 class _Section(BaseModel):
@@ -282,13 +288,6 @@ class EgressSettings(_GlobalEgress):
 KEYRING_SERVICE = "vante"
 """The OS keychain service name vante stores provider and adapter keys under."""
 
-KNOWN_PROVIDERS = ("anthropic",)
-"""LLM providers this release of vante supports (ADR-0025)."""
-
-DEFAULT_LEAD_MODEL = "anthropic:claude-sonnet-5-5"
-DEFAULT_SPECIALIST_MODEL = "anthropic:claude-haiku-5-5"
-DEFAULT_REPORT_MODEL = "anthropic:claude-sonnet-5-5"
-
 
 class ModelRole(StrEnum):
     """The agent roles that select a model from ``[models]`` (ADR-0025)."""
@@ -298,26 +297,59 @@ class ModelRole(StrEnum):
     REPORT = "report"
 
 
-def parse_model_id(spec: str) -> tuple[str, str]:
-    """Split a ``provider:model`` string into ``(provider, model)`` and check the provider."""
-    provider, sep, model = spec.partition(":")
-    if not sep or not provider or not model or any(ch.isspace() for ch in spec):
+PROVIDER_ALIAS = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+"""How a provider is named: a lowercase ASCII letter, then lowercase letters and digits with
+single underscores between segments. ``VANTE_*`` reads a double underscore as nesting."""
+
+ProviderAlias = Annotated[str, Field(pattern=f"^{PROVIDER_ALIAS.pattern}$")]
+
+
+def parse_model_reference(reference: str) -> tuple[str, str]:
+    """Split a model reference (``provider:model``) at its first colon into ``(alias, model
+    ID)``.
+
+    The model part is opaque: it keeps any slashes and further colons, as gateways and local
+    servers spell their models (``openrouter:anthropic/claude-sonnet-5-5``, ``local:qwen3:32b``).
+    Only the spelling is checked here; whether a provider has the alias is checked where the
+    model is used (`resolve_model`).
+    """
+    alias, sep, model = reference.partition(":")
+    if not sep or not alias or not model or any(ch.isspace() for ch in reference):
+        raise ValueError("must be spelled 'provider:model', for example 'openrouter:openai/gpt-5'")
+    if not PROVIDER_ALIAS.fullmatch(alias):
         raise ValueError(
-            "must be spelled 'provider:model', for example 'anthropic:claude-sonnet-5-5'"
+            f"{alias!r} isn't a provider name: provider names start with a lowercase letter and "
+            "use lowercase letters, digits and single underscores"
         )
-    if provider not in KNOWN_PROVIDERS:
-        known = ", ".join(KNOWN_PROVIDERS)
-        raise ValueError(f"unknown provider {provider!r}; supported providers: {known}")
-    return provider, model
+    return alias, model
 
 
-def _validate_model_id(spec: str) -> str:
-    parse_model_id(spec)
-    return spec
+def _validate_model_reference(reference: str) -> str:
+    parse_model_reference(reference)
+    return reference
 
 
-ModelId = Annotated[str, AfterValidator(_validate_model_id)]
-"""A ``provider:model`` string naming a supported provider (ADR-0025)."""
+ModelReference = Annotated[str, AfterValidator(_validate_model_reference)]
+"""A model reference: a provider alias, a colon, then an opaque model ID."""
+
+
+def define_provider_advice(alias: str) -> str:
+    """How the analyst defines the provider `alias`, wherever a setting names it and no
+    provider has it."""
+    return (
+        f"define [providers.{alias}] in the global config or set "
+        f"VANTE_PROVIDERS__{alias.upper()}__BASE_URL"
+    )
+
+
+def lead_model_advice(where: str = "the global config or VANTE_MODELS__LEAD") -> str:
+    """How the analyst configures a lead model, wherever one is missing; `where` names the
+    place to set it."""
+    return f'run `vante setup`, or set [models] lead = "<provider>:<model>" in {where}'
+
+
+class NoModelError(ConfigError):
+    """No model is configured for a role that needs one."""
 
 
 ThinkingLevel = Literal["off", "low", "medium", "high"]
@@ -337,16 +369,25 @@ class ThinkingSettings(_Section):
             case ModelRole.REPORT:
                 return self.report
 
+    def is_on(self, role: ModelRole) -> bool:
+        """Whether `role` asks its provider for reasoning."""
+        return self.for_role(role) != "off"
+
 
 class ModelsSettings(_Section):
-    """Which chat model each agent role uses (ADR-0025). Allowed in every config layer."""
+    """Which chat model each agent role uses. Allowed in every config layer.
 
-    lead: ModelId = DEFAULT_LEAD_MODEL
-    specialist: ModelId = DEFAULT_SPECIALIST_MODEL
-    report: ModelId = DEFAULT_REPORT_MODEL
+    No role has a default. ``specialist`` and ``report`` left unset use the effective ``lead``
+    once every layer is merged, so changing the lead changes them too; a role set explicitly
+    keeps its model.
+    """
 
-    def for_role(self, role: ModelRole) -> str:
-        """The configured ``provider:model`` string for `role`."""
+    lead: ModelReference | None = None
+    specialist: ModelReference | None = None
+    report: ModelReference | None = None
+
+    def explicit(self, role: ModelRole) -> str | None:
+        """The model reference set for `role` itself, before an unset role takes the lead."""
         match role:
             case ModelRole.LEAD:
                 return self.lead
@@ -355,24 +396,138 @@ class ModelsSettings(_Section):
             case ModelRole.REPORT:
                 return self.report
 
+    def by_role(self) -> dict[ModelRole, str]:
+        """Each role's effective model reference, in role order; empty without a lead model."""
+        if self.lead is None:
+            return {}
+        return {role: self.for_role(role) for role in ModelRole}
 
-class AnthropicProviderSettings(_Section):
-    """Anthropic credentials, allowed only in the global config or ``VANTE_*`` (ADR-0014)."""
+    def for_role(self, role: ModelRole) -> str:
+        """The effective model reference for `role`.
 
-    api_key: SecretStr | None = Field(default=None, repr=False)
+        Raises `NoModelError` when neither `role` nor ``lead`` names a model.
+        """
+        explicit = self.explicit(role)
+        model = explicit if explicit is not None else self.lead
+        if model is None:
+            raise NoModelError(f"no lead model is configured (models.lead); {lead_model_advice()}")
+        return model
 
-    @field_validator("api_key")
-    @classmethod
-    def _non_empty(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is not None and not value.get_secret_value().strip():
-            raise ValueError("must not be empty")
-        return value
+
+def normalize_base_url(url: str) -> str:
+    """`url` as one endpoint is spelled everywhere: scheme and host lowercase, the scheme's
+    default port dropped, trailing slashes removed. Refuses anything but an absolute HTTP(S)
+    URL with a host, an optional port and a path. Never echoes `url`, which may hold
+    credentials."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError("must be an absolute http:// or https:// URL") from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or parts.hostname is None or not parts.hostname:
+        raise ValueError("must be an absolute http:// or https:// URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(
+            "must not carry credentials; give the provider's key as api_key, in "
+            "VANTE_PROVIDERS__<NAME>__API_KEY or in the OS keychain"
+        )
+    if parts.query or url.rstrip("/").endswith("?"):
+        raise ValueError("must not have a query string")
+    if parts.fragment or "#" in url:
+        raise ValueError("must not have a fragment")
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if port is None or port == default_port else f"{host}:{port}"
+    return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
 
 
-class ProvidersSettings(_Section):
-    """LLM provider credentials, global-only (ADR-0014, ADR-0025)."""
+def _checked_base_url(url: str) -> str:
+    normalize_base_url(url)
+    return url
 
-    anthropic: AnthropicProviderSettings = AnthropicProviderSettings()
+
+def is_loopback_host(host: str) -> bool:
+    """Whether `host` is ``localhost`` or a literal loopback address; a private address isn't."""
+    host = host.removeprefix("[").removesuffix("]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_url(base_url: str) -> bool:
+    """Whether the normalized `base_url` points at ``localhost`` or a literal loopback
+    address: reached directly, never through a proxy, and allowed plain HTTP."""
+    return is_loopback_host(urlsplit(base_url).hostname or "")
+
+
+def is_plain_http_off_loopback(base_url: str) -> bool:
+    """Whether the normalized `base_url` sends plain HTTP off this machine, which a provider
+    may do only with ``allow_insecure``."""
+    return not base_url.startswith("https://") and not is_loopback_url(base_url)
+
+
+def _non_empty_key(value: SecretStr | None) -> SecretStr | None:
+    if value is not None and not value.get_secret_value().strip():
+        raise ValueError("must not be empty")
+    return value
+
+
+ProviderKey = Annotated[SecretStr | None, AfterValidator(_non_empty_key)]
+
+
+class _ProviderLayer(_Section):
+    """What one config layer may say about a provider. Layers merge before the provider as a
+    whole is checked (`ProviderSettings`), so the environment can add a key to a provider the
+    global config defines."""
+
+    base_url: Annotated[str, AfterValidator(_checked_base_url)] | None = None
+    auth: bool | None = None
+    api_key: ProviderKey = Field(default=None, repr=False)
+    streaming: bool | None = None
+    allow_insecure: bool | None = None
+
+
+class ProviderSettings(_Section):
+    """A provider: one OpenAI Chat Completions compatible endpoint, defined only in the global
+    config or ``VANTE_*`` (ADR-0014)."""
+
+    base_url: Annotated[str, AfterValidator(normalize_base_url)]
+    """The API base including its full prefix (``https://openrouter.ai/api/v1``), normalized.
+    vante appends only protocol resource paths such as ``/chat/completions``."""
+    auth: bool = True
+    """Whether requests carry ``Authorization: Bearer <key>``; `False` sends no such header."""
+    api_key: ProviderKey = Field(default=None, repr=False)
+    streaming: bool = True
+    allow_insecure: bool = False
+    """Whether plain ``http://`` may reach a host other than the loopback."""
+
+    @property
+    def is_loopback(self) -> bool:
+        """Whether the endpoint is ``localhost`` or a literal loopback address: reached
+        directly, never through a proxy, and allowed plain HTTP."""
+        return is_loopback_url(self.base_url)
+
+    @property
+    def is_https(self) -> bool:
+        return self.base_url.startswith("https://")
+
+    @model_validator(mode="after")
+    def _check(self) -> "ProviderSettings":
+        if not self.auth and self.api_key is not None:
+            raise ValueError("api_key: a provider with auth = false takes no key; remove it")
+        if is_plain_http_off_loopback(self.base_url) and not self.allow_insecure:
+            raise ValueError(
+                "base_url: plain http:// is allowed only to localhost or a loopback address; "
+                "use https://, or set allow_insecure = true to send this provider's traffic "
+                "unencrypted"
+            )
+        return self
 
 
 def _non_empty_secret(value: SecretStr) -> SecretStr:
@@ -460,7 +615,10 @@ class LlmSettings(_Section):
     """The egress profile LLM calls use: ``direct`` or a profile defined in the global config."""
 
 
-class _EnvironmentLayer(_Section):
+class _Settings(_Section):
+    """Every setting but the providers, which a layer spells partially (`_ProviderLayer`) and
+    the effective config holds whole (`ProviderSettings`)."""
+
     dns: DnsSettings = DnsSettings()
     tracing: TracingSettings = TracingSettings()
     container: ContainerSettings = ContainerSettings()
@@ -469,7 +627,6 @@ class _EnvironmentLayer(_Section):
     llm: LlmSettings = LlmSettings()
     models: ModelsSettings = ModelsSettings()
     thinking: ThinkingSettings = ThinkingSettings()
-    providers: ProvidersSettings = ProvidersSettings()
     keys: AdapterKeys = Field(default={}, repr=False)
     specialists: SpecialistList | None = None
     auto_approve: AutoApprovePolicy = AutoApprovePolicy.OFF
@@ -477,10 +634,65 @@ class _EnvironmentLayer(_Section):
     concurrency: ConcurrencySettings = ConcurrencySettings()
 
 
-class Config(_EnvironmentLayer):
+class _EnvironmentLayer(_Settings):
+    providers: dict[ProviderAlias, _ProviderLayer] = {}
+
+
+class Config(_Settings):
     """The effective config: every layer merged and validated."""
 
+    providers: dict[ProviderAlias, ProviderSettings] = {}
+    """The LLM providers by alias: global config and ``VANTE_*`` only (ADR-0014)."""
     pricing: Pricing = Pricing()
+    global_models: ModelsSettings = ModelsSettings()
+    """The role models the global config and ``VANTE_*`` alone select, before any project,
+    investigation or command-line override: their providers are the trusted ones (ADR-0028).
+    `load_config` fills it from the same reads as everything else, so it is part of the
+    snapshot."""
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """The model one role or override uses, and the provider that serves it."""
+
+    reference: str
+    """The model reference as configured."""
+    alias: str
+    model: str
+    """The model ID sent to the provider, opaque to vante."""
+    provider: ProviderSettings
+
+
+def resolve_model(config: Config, role: ModelRole, model: str | None = None) -> ModelChoice:
+    """The model `role` uses under `config`, or `model` (a model reference override such
+    as a specialist definition's) when given, with its provider.
+
+    Raises `ConfigError` when no model is configured, the spelling is wrong, or no provider
+    has the alias. Loads nothing but the config, so offline checks can call it.
+    """
+    reference = model if model is not None else config.models.for_role(role)
+    try:
+        alias, model_id = parse_model_reference(reference)
+    except ValueError as error:
+        raise ConfigError(f"invalid model {reference!r}: {error}") from None
+    provider = config.providers.get(alias)
+    if provider is None:
+        raise ConfigError(
+            f"the model {reference!r} names the provider {alias!r}, which isn't defined; "
+            + define_provider_advice(alias)
+        )
+    return ModelChoice(reference=reference, alias=alias, model=model_id, provider=provider)
+
+
+def model_endpoint(config: Config, model: str) -> str | None:
+    """The normalized ``base_url`` of the provider the model reference `model` names, or `None`
+    when it names no defined provider."""
+    try:
+        alias, _ = parse_model_reference(model)
+    except ValueError:
+        return None
+    provider = config.providers.get(alias)
+    return None if provider is None else provider.base_url
 
 
 # What each config file may hold. Secrets belong only in `_GlobalLayer`.
@@ -495,7 +707,7 @@ class _GlobalLayer(_Section):
     llm: LlmSettings = LlmSettings()
     models: ModelsSettings = ModelsSettings()
     thinking: ThinkingSettings = ThinkingSettings()
-    providers: ProvidersSettings = ProvidersSettings()
+    providers: dict[ProviderAlias, _ProviderLayer] = {}
     keys: AdapterKeys = Field(default={}, repr=False)
     pricing: Pricing = Pricing()
 
@@ -554,10 +766,6 @@ _FILE_LAYERS: dict[str, type[BaseModel]] = {
 }
 
 
-class ConfigError(Exception):
-    """A config source holds a key that isn't allowed there, or a value that isn't valid."""
-
-
 def load_config(
     *,
     project_dir: Path | None = None,
@@ -576,7 +784,13 @@ def load_config(
     for layer in layers:
         layer.check()
     merged = _deep_merge([layer.data for layer in layers])
-    config = Config.model_validate(merged)
+    merged["global_models"] = _deep_merge(
+        [dict(_table(layer.data, "models")) for layer in layers if layer.is_global]
+    )
+    try:
+        config = Config.model_validate(merged)
+    except ValidationError as error:
+        raise _merged_error(error, layers) from None
     for layer in layers:
         layer.check_profiles(config.egress.profiles)
     return config
@@ -652,6 +866,12 @@ class _Layer:
     spellings: Mapping[tuple[str, ...], str] = field(default_factory=dict)
     """How this source spells a key, for example ``VANTE_DNS__RESOLVER`` for ``dns.resolver``."""
 
+    @property
+    def is_global(self) -> bool:
+        """Whether the analyst's own settings for every project: the global config or
+        ``VANTE_*``."""
+        return self.file_kind == "global" or self.model is _EnvironmentLayer
+
     def check(self) -> None:
         try:
             self.model.model_validate(self.data)
@@ -709,6 +929,33 @@ class _Layer:
             if parts[:end] in self.spellings:
                 return self.spellings[parts[:end]]
         return ".".join(parts)
+
+
+def _merged_error(error: ValidationError, layers: list[_Layer]) -> ConfigError:
+    """Say what is wrong with settings that are valid in each layer but not once merged, such
+    as a provider whose base URL and key come from different layers, naming where each
+    offending key is set."""
+    problems = []
+    for detail in error.errors():
+        loc = tuple(str(part) for part in detail["loc"])
+        message = str(detail["msg"]).removeprefix("Value error, ")
+        # A provider's own check names the key it is about: `api_key: ...`.
+        key, sep, rest = message.partition(": ")
+        if sep and key in ProviderSettings.model_fields:
+            loc, message = (*loc, key), rest
+        problems.append(f"{_where(loc, layers)}: {message}")
+    lines = "\n".join(f"  - {problem}" for problem in problems)
+    return ConfigError(f"effective config:\n{lines}")
+
+
+def _where(loc: tuple[str, ...], layers: list[_Layer]) -> str:
+    """`loc` as the highest layer that sets it (or the nearest table around it) spells it."""
+    for end in range(len(loc), 0, -1):
+        for layer in reversed(layers):
+            if _is_set(layer.data, loc[:end]):
+                spelled = layer.spell(loc)
+                return spelled if layer.spellings else f"{spelled} ({layer.source})"
+    return ".".join(loc)
 
 
 def _unknown_profile(key: str, name: object) -> str:
@@ -811,6 +1058,30 @@ def unvalidated_secrets(env: Mapping[str, str] | None = None) -> list[tuple[str,
         if name.startswith(ENV_PREFIX):
             layers.append(_nest(tuple(name.removeprefix(ENV_PREFIX).lower().split("__")), value))
     return [secret for layer in layers for secret in _secret_leaves(layer, ())]
+
+
+def unvalidated_provider_endpoints(env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
+    """``(alias, base_url)`` for every provider the global config and ``VANTE_*`` define with a
+    usable base URL, unvalidated otherwise.
+
+    A global config that fails validation yields no `Config`, yet the keychain keys of its
+    providers, which are stored by endpoint, must still be found for the redactor (ADR-0014).
+    """
+    if env is None:
+        env = os.environ
+    layers: list[dict[str, object]] = []
+    with suppress(ConfigError):
+        layers.append(_read_toml(global_config_path(env)))
+    for name, value in env.items():
+        if name.startswith(ENV_PREFIX):
+            layers.append(_nest(tuple(name.removeprefix(ENV_PREFIX).lower().split("__")), value))
+    endpoints = []
+    for alias, provider in _table(_deep_merge(layers), "providers").items():
+        url = provider.get("base_url") if isinstance(provider, dict) else None
+        if isinstance(url, str):
+            with suppress(ValueError):
+                endpoints.append((str(alias), normalize_base_url(url)))
+    return endpoints
 
 
 def _secret_leaves(data: Mapping[str, Any], path: tuple[str, ...]) -> Iterator[tuple[str, str]]:

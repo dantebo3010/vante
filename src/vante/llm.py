@@ -1,77 +1,95 @@
-"""LLM provider seam: the one factory that builds chat models (ADR-0005, ADR-0025).
+"""LLM seam: the one factory that builds chat models (ADR-0005, ADR-0028).
 
-Every agent gets its chat model through `chat_model`. Keys come only from vante's own secret
-sources (``VANTE_*`` environment variables, the global config, then the OS keychain under
-service ``vante``), and every environment variable ``langchain-anthropic`` or the
-``anthropic`` SDK would otherwise consult is pinned explicitly so foreign credentials, base
-URLs, headers, proxies and OpenTelemetry settings have no effect.
+Every agent gets its chat model through `chat_model`: a `ChatOpenAI` that speaks the OpenAI
+Chat Completions protocol to the provider the role's model reference names. vante has no
+built-in providers: each is an endpoint the analyst defines in the global config or
+``VANTE_*`` (`vante.config.ProviderSettings`).
 
-LLM calls use their own global-only egress profile (``llm.egress``, default ``direct``),
-independent of adapter egress, under ADR-0021's fail-closed rules: ``trust_env=False``, a
-reachability check before returning the client when a proxy is configured, the environment
-proxy guard under ``direct``, and ``socks5h`` only.
+`vante.llm_transport` decides how a provider's requests travel (direct to the loopback, else
+``llm.egress``), resolves its key and builds the HTTP clients; this module builds the OpenAI
+SDK clients on them and pins every setting the SDK or LangChain would otherwise take from the
+environment, so foreign credentials, base URLs, organizations, projects, headers, proxies and
+gateways have no effect. The Responses API is never selected, and the SDK never retries on its
+own.
+
+vante retries instead (`RETRY_WAIT`): at most twice per request, and only for failures that
+clearly happened before the provider began a response, such as a rate limit or a connection
+that could not be established. A response that broke off is never replayed, streamed or not.
+
+A role's ``thinking`` other than ``off`` asks for that ``reasoning_effort``, and the reasoning
+text an endpoint returns (``reasoning_content`` or ``reasoning``, neither part of the OpenAI
+API) is kept under `REASONING` for `vante.agents.ask_model`, which shows it and drops it.
 """
 
-import os
-import ssl
-from collections.abc import Mapping
-from typing import Any, cast, override
+import asyncio
+import time
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import Any, override
 
-import anthropic
-import httpcore
 import httpcore2
 import httpx2
-from langchain_anthropic import ChatAnthropic
+import openai
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import BaseMessage
+from langchain_core.outputs import ChatGenerationChunk, ChatResult
+from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
-from vante.config import (
-    DIRECT,
-    AnthropicProviderSettings,
-    Config,
-    ModelRole,
-    ThinkingLevel,
-    parse_model_id,
+from vante import llm_transport
+from vante.config import Config, ConfigError, ModelRole, ThinkingLevel, resolve_model
+from vante.llm_transport import (
+    ProbeResult,
+    ProbeStatus,
+    Route,
+    TransportError,
+    probe_provider,
 )
-from vante.egress import (
-    Egress,
-    EgressError,
-    check_reachable_sync,
-    install_log_scrubbing,
-    proxy_address,
-    refuse_environment_proxy,
-    resolve_llm_egress,
-)
-from vante.keys import (
-    PROVIDER_ENDPOINTS,
-    IgnoredVariable,
-    ignored_variables_in,
-    provider_account,
-    provider_key,
-    provider_key_advice,
-)
+from vante.store import is_token_count
 from vante.telemetry import configure_tracing
 
-ANTHROPIC_BASE_URL = PROVIDER_ENDPOINTS["anthropic"]
-"""Pinned Anthropic API base URL; ``ANTHROPIC_BASE_URL`` and ``ANTHROPIC_API_URL`` are ignored."""
+__all__ = [
+    "REASONING",
+    "UNREPORTED_TOKENS",
+    "LlmError",
+    "ProbeResult",
+    "ProbeStatus",
+    "chat_model",
+    "probe_provider",
+    "test_chat_model",
+]
 
-_STREAM_CHUNK_TIMEOUT = 120.0
-"""Pinned stream chunk timeout; ``LANGCHAIN_ANTHROPIC_STREAM_CHUNK_TIMEOUT_S`` is ignored."""
+STREAM_CHUNK_TIMEOUT = 120.0
+"""Pinned stream chunk timeout; ``LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S`` is ignored."""
 
-_REQUEST_TIMEOUT = anthropic.Timeout(600.0, connect=10.0)
-"""Finite deadline for Anthropic requests (10s connect, 10m read/write/pool).
+RETRY_WAIT: tuple[float, ...] = (1.0, 4.0)
+"""Seconds to wait before each retry of a request; one entry per retry, so at most two."""
 
-Also distinct from `anthropic.DEFAULT_TIMEOUT` (5s connect), which otherwise triggers the
-SDK's non-streaming guard against `langchain-anthropic`'s default 128k `max_tokens`.
-"""
+MAX_RETRY_WAIT = 30.0
+"""The longest a provider's Retry-After may ask vante to wait; a longer one fails at once."""
 
-_MIN_REDACTED = 8
-"""Secrets shorter than this aren't redacted, since that would mangle ordinary text."""
+UNREPORTED_TOKENS = "unreported_tokens"
+"""The response metadata key listing the token counts (``input_tokens``, ``output_tokens``) a
+provider's usage left out, which LangChain would otherwise report as 0."""
+
+REASONING = "reasoning_content"
+"""The ``additional_kwargs`` key holding the reasoning text an endpoint returned, when the
+role's thinking is on. It never leaves the model call: `vante.agents.ask_model` shows it and
+takes it out of the reply."""
+
+_REASONING_FIELDS = ("reasoning_content", "reasoning")
+"""Where OpenAI-compatible endpoints put reasoning text; neither is part of the OpenAI API, and
+an endpoint sending both sends the same text twice."""
+
+_TOKEN_FIELDS = (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"))
+
+_RETRIED_STATUSES = frozenset({429, 503})
+"""Rate limited or overloaded: the provider refused the request without working on it."""
 
 
 class LlmError(Exception):
-    """A chat model couldn't be built (missing key, unknown role, invalid model or bad egress)."""
+    """A chat model couldn't be built: no model or key, an unknown role or provider, or a
+    refused route."""
 
 
 def test_chat_model(role: ModelRole, config: Config, model: str) -> BaseChatModel | None:
@@ -79,6 +97,7 @@ def test_chat_model(role: ModelRole, config: Config, model: str) -> BaseChatMode
 
     This is the one seam for CLI and integration tests, which replace it via
     ``monkeypatch.setattr(llm, "test_chat_model", ...)``, matching `vante.cli.dev_run_transport`.
+    `model` is the model reference the role or override selects.
     """
     return None
 
@@ -92,102 +111,29 @@ def chat_model(
 ) -> BaseChatModel:
     """Build the chat model for `role` under `config`, optionally overriding `model`.
 
-    `model`, when given, is a ``provider:model`` string (for example a specialist definition's
-    override). `network` is the network backend provider connections and the reachability
-    check use; `None` is the real network, and tests pass a fake proxy. Tracing is forced off
-    unless ``config.tracing.langsmith`` is enabled.
+    `model`, when given, is a model reference (for example a specialist definition's
+    override). `network` is the network provider connections and the reachability check use;
+    `None` is the real network, and tests pass a fake one. Tracing is forced off unless
+    ``config.tracing.langsmith`` is enabled.
     """
     resolved_role = _parse_role(role)
-    model_spec = model if model is not None else config.models.for_role(resolved_role)
     try:
-        provider, model_name = parse_model_id(model_spec)
-    except ValueError as error:
-        raise LlmError(f"invalid model {model_spec!r}: {error}") from None
+        reference = model if model is not None else config.models.for_role(resolved_role)
+    except ConfigError as error:
+        raise LlmError(str(error)) from None
 
     configure_tracing(enabled=config.tracing.langsmith)
 
-    injected = test_chat_model(resolved_role, config, model_spec)
+    injected = test_chat_model(resolved_role, config, reference)
     if injected is not None:
         return injected
 
-    install_log_scrubbing()
-
-    api_key = provider_key(provider, config)
-    if api_key is None:
-        raise LlmError(_missing_key_message(provider))
-
     try:
-        egress = resolve_llm_egress(config)
-        refuse_environment_proxy(egress)
-        check_reachable_sync(egress, None if network is None else _HttpcoreSyncAdapter(network))
-    except EgressError as error:
+        choice = resolve_model(config, resolved_role, reference)
+        route = llm_transport.route(choice.alias, config, network=network)
+        return _build(choice.model, route, config.thinking.for_role(resolved_role))
+    except (ConfigError, TransportError) as error:
         raise LlmError(str(error)) from None
-
-    if provider == "anthropic":
-        return _build_anthropic_model(
-            model_name, api_key, egress, network, config.thinking.for_role(resolved_role)
-        )
-    raise LlmError(f"unsupported provider {provider!r}")
-
-
-def check_provider_key(provider: str, key: str, config: Config) -> str | None:
-    """Why `provider` doesn't accept `key`, or `None` if it does.
-
-    Sends one authenticated request that costs nothing, counting a prompt's tokens, with the
-    chat model `chat_model` builds for the first role whose model `provider` serves, so it
-    takes the same client and egress as every LLM call. The answer never contains the key.
-    """
-    role = next(
-        role for role in ModelRole if parse_model_id(config.models.for_role(role))[0] == provider
-    )
-    keyed = config.model_copy(
-        update={
-            "providers": config.providers.model_copy(
-                update={provider: AnthropicProviderSettings(api_key=SecretStr(key))}
-            )
-        }
-    )
-    try:
-        chat_model(role, keyed).get_num_tokens_from_messages([HumanMessage("vante setup")])
-    except anthropic.AuthenticationError:
-        return "the provider refused the key"
-    except anthropic.PermissionDeniedError:
-        return f"the key may not use {config.models.for_role(role)}"
-    except anthropic.NotFoundError:
-        # Storing the key wouldn't help: every session would ask for the same model.
-        return (
-            f"the provider doesn't know the model {config.models.for_role(role)}; set a model it "
-            "knows in the [models] setting"
-        )
-    except anthropic.APIStatusError as error:
-        # A rate limit or an outage isn't the provider accepting the key, so it isn't stored
-        # (docs/design.md §2); the analyst may try again or store it unchecked.
-        answer = (
-            f"the provider answered with HTTP {error.status_code}: {error.message}; run "
-            "`vante setup` again later, or `vante setup --no-verify` to store the key without "
-            "checking it"
-        )
-        return _redact(answer, key, provider)
-    except anthropic.APIConnectionError:
-        route = (
-            ""
-            if config.llm.egress == DIRECT
-            else f" through the egress profile {config.llm.egress}"
-        )
-        return (
-            f"couldn't reach {ANTHROPIC_BASE_URL}{route}; check your connection, or run "
-            "`vante setup --no-verify` to store the key without checking it"
-        )
-    except LlmError as error:
-        return _redact(str(error), key, provider)
-    return None
-
-
-def _redact(text: str, key: str, provider: str) -> str:
-    # As everywhere else, values too short to be a key aren't redacted (ADR-0014).
-    if len(key) < _MIN_REDACTED:
-        return text
-    return text.replace(key, f"[REDACTED:{provider_account(provider)}]")
 
 
 def _parse_role(role: ModelRole | str) -> ModelRole:
@@ -200,298 +146,295 @@ def _parse_role(role: ModelRole | str) -> ModelRole:
         raise LlmError(f"unknown model role {role!r}; expected one of: {allowed}") from None
 
 
-def _missing_key_message(provider: str) -> str:
-    ignored = [
-        name
-        for name, kind in ignored_variables_in(provider, os.environ).items()
-        if kind is IgnoredVariable.KEY
-    ]
-    note = (
-        f" ({' and '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} set in the "
-        "environment, but vante ignores it by design)"
-        if ignored
-        else ""
+def _build(model_name: str, route: Route, thinking: ThinkingLevel) -> ChatOpenAI:
+    # Explicit values for everything the SDK would otherwise read from the environment:
+    # OPENAI_API_KEY and OPENAI_ADMIN_KEY (an explicit key, "" without auth), OPENAI_BASE_URL,
+    # OPENAI_ORG_ID, OPENAI_PROJECT_ID and OPENAI_WEBHOOK_SECRET. OPENAI_CUSTOM_HEADERS is
+    # always read, so the headers it set are cleared afterwards.
+    options: dict[str, Any] = {
+        "api_key": route.key or "",
+        "admin_api_key": "",
+        "organization": "",
+        "project": "",
+        "webhook_secret": "",
+        "base_url": route.base_url,
+        "timeout": llm_transport.REQUEST_TIMEOUT,
+        "max_retries": 0,
+        "default_headers": {},
+        "_enforce_credentials": False,
+    }
+    sync_type, async_type = (
+        (openai.OpenAI, openai.AsyncOpenAI)
+        if route.key is not None
+        else (_KeylessOpenAI, _KeylessAsyncOpenAI)
     )
-    return f"no API key configured for provider {provider!r}{note}; {provider_key_advice(provider)}"
-
-
-def _build_anthropic_model(
-    model_name: str,
-    api_key: str,
-    egress: Egress,
-    network: httpcore2.NetworkBackend | None,
-    thinking: ThinkingLevel,
-) -> ChatAnthropic:
-    # Pin every knob `anthropic` and `langchain-anthropic` would otherwise read from the
-    # environment: credentials (explicit api_key disables ANTHROPIC_API_KEY,
-    # ANTHROPIC_AUTH_TOKEN, profiles and federation), base URL, webhook signing key,
-    # OpenTelemetry export/propagation, httpx2 proxy env (trust_env=False), ANTHROPIC_PROXY,
-    # stream chunk timeout, and ANTHROPIC_CUSTOM_HEADERS.
-    http_client = anthropic.DefaultHttpxClient(
-        trust_env=False, transport=_egress_sync_transport(egress, network)
-    )
-    http_async_client = anthropic.DefaultAsyncHttpxClient(
-        trust_env=False, transport=_egress_async_transport(egress, network)
-    )
-    sync_client = anthropic.Client(
-        api_key=api_key,
-        base_url=ANTHROPIC_BASE_URL,
-        timeout=_REQUEST_TIMEOUT,
-        webhook_key="",
-        open_telemetry={"propagation": False, "traces": False},
-        http_client=http_client,
-    )
-    async_client = anthropic.AsyncClient(
-        api_key=api_key,
-        base_url=ANTHROPIC_BASE_URL,
-        timeout=_REQUEST_TIMEOUT,
-        webhook_key="",
-        open_telemetry={"propagation": False, "traces": False},
-        http_client=http_async_client,
-    )
-    _discard_env_custom_headers(sync_client)
-    _discard_env_custom_headers(async_client)
-    return ChatAnthropic(
-        model_name=model_name,
-        # Keep Anthropic's native signed blocks regardless of LC_OUTPUT_VERSION.
+    root = sync_type(http_client=route.sync_client(), **options)
+    root_async = async_type(http_client=route.async_client(), **options)
+    for client in (root, root_async):
+        _pin(client)
+    # With its clients given, ChatOpenAI builds none, so OPENAI_API_BASE, OPENAI_PROXY, the
+    # LangSmith gateway variables and the TCP keepalive variables never reach a request.
+    return _ProviderChatModel(
+        model=model_name,
+        api_key=SecretStr(route.key or "unused"),
+        base_url=route.base_url,
+        organization=None,
+        openai_proxy=None,
+        http_socket_options=(),
+        client=root.chat.completions,
+        async_client=root_async.chat.completions,
+        root_client=root,
+        root_async_client=root_async,
+        use_responses_api=False,
+        # Not LC_OUTPUT_VERSION: replies keep one shape in checkpoints and the transcript.
         output_version="v0",
-        thinking=None if thinking == "off" else {"type": "adaptive", "display": "summarized"},
+        # `off` leaves the endpoint's default; `reasoning` would select the Responses API.
         reasoning_effort=None if thinking == "off" else thinking,
-        api_key=SecretStr(api_key),
-        base_url=ANTHROPIC_BASE_URL,
-        anthropic_proxy=None,
-        stream_chunk_timeout=_STREAM_CHUNK_TIMEOUT,
-        client=sync_client,
-        async_client=async_client,
+        show_reasoning=thinking != "off",
+        streaming=route.provider.streaming,
+        stream_usage=True,
+        stream_chunk_timeout=STREAM_CHUNK_TIMEOUT,
+        max_retries=0,
+        request_timeout=llm_transport.REQUEST_TIMEOUT,
+        default_headers=None,
     )
 
 
-def _httpx2_proxy(egress: Egress) -> httpx2.Proxy:
-    url = egress.proxy
-    if url is None:
-        raise ValueError(f"the egress profile {egress.profile} has no proxy")
-    _, port = proxy_address(egress)
-    return httpx2.Proxy(httpx2.URL(str(url)).copy_with(port=port))
-
-
-def _egress_sync_transport(
-    egress: Egress, network: httpcore2.NetworkBackend | None
-) -> httpx2.HTTPTransport:
-    ssl_context = httpx2.create_ssl_context(trust_env=False)
-    limits = anthropic.DEFAULT_CONNECTION_LIMITS
-    proxy = None if egress.proxy is None else _httpx2_proxy(egress)
-    transport = httpx2.HTTPTransport(
-        verify=ssl_context,
-        http2=True,
-        trust_env=False,
-        proxy=proxy,
-        limits=limits,
-    )
-    if network is None:
-        return transport
-    if not isinstance(getattr(transport, "_pool", None), httpcore2.ConnectionPool):
-        raise LlmError("vante can't put the test network under this httpx2's transport")
-    transport._pool = _sync_pool(egress, ssl_context, limits, network)
-    return transport
-
-
-def _egress_async_transport(
-    egress: Egress, network: httpcore2.NetworkBackend | None
-) -> httpx2.AsyncHTTPTransport:
-    ssl_context = httpx2.create_ssl_context(trust_env=False)
-    limits = anthropic.DEFAULT_CONNECTION_LIMITS
-    proxy = None if egress.proxy is None else _httpx2_proxy(egress)
-    transport = httpx2.AsyncHTTPTransport(
-        verify=ssl_context,
-        http2=True,
-        trust_env=False,
-        proxy=proxy,
-        limits=limits,
-    )
-    if network is None:
-        return transport
-    if not isinstance(getattr(transport, "_pool", None), httpcore2.AsyncConnectionPool):
-        raise LlmError("vante can't put the test network under this httpx2's transport")
-    transport._pool = _async_pool(egress, ssl_context, limits, _AsyncNetworkAdapter(network))
-    return transport
-
-
-def _sync_pool(
-    egress: Egress,
-    ssl_context: ssl.SSLContext,
-    limits: httpx2.Limits,
-    network: httpcore2.NetworkBackend,
-) -> httpcore2.ConnectionPool:
-    if egress.proxy is None:
-        return httpcore2.ConnectionPool(
-            ssl_context=ssl_context,
-            http2=True,
-            network_backend=network,
-            max_connections=limits.max_connections,
-            max_keepalive_connections=limits.max_keepalive_connections,
-            keepalive_expiry=limits.keepalive_expiry,
-        )
-    proxy = _httpx2_proxy(egress)
-    _, port = proxy_address(egress)
-    proxy_url = httpcore2.URL(
-        scheme=proxy.url.raw_scheme,
-        host=proxy.url.raw_host,
-        port=port,
-        target=b"/",
-    )
-    pool = httpcore2.SOCKSProxy(
-        proxy_url=proxy_url,
-        proxy_auth=proxy.raw_auth,
-        ssl_context=ssl_context,
-        http2=True,
-        network_backend=network,
-        max_connections=limits.max_connections,
-        max_keepalive_connections=limits.max_keepalive_connections,
-        keepalive_expiry=limits.keepalive_expiry,
-    )
-    return cast(httpcore2.ConnectionPool, pool)
-
-
-def _async_pool(
-    egress: Egress,
-    ssl_context: ssl.SSLContext,
-    limits: httpx2.Limits,
-    network: httpcore2.AsyncNetworkBackend,
-) -> httpcore2.AsyncConnectionPool:
-    if egress.proxy is None:
-        return httpcore2.AsyncConnectionPool(
-            ssl_context=ssl_context,
-            http2=True,
-            network_backend=network,
-            max_connections=limits.max_connections,
-            max_keepalive_connections=limits.max_keepalive_connections,
-            keepalive_expiry=limits.keepalive_expiry,
-        )
-    proxy = _httpx2_proxy(egress)
-    _, port = proxy_address(egress)
-    proxy_url = httpcore2.URL(
-        scheme=proxy.url.raw_scheme,
-        host=proxy.url.raw_host,
-        port=port,
-        target=b"/",
-    )
-    pool = httpcore2.AsyncSOCKSProxy(
-        proxy_url=proxy_url,
-        proxy_auth=proxy.raw_auth,
-        ssl_context=ssl_context,
-        http2=True,
-        network_backend=network,
-        max_connections=limits.max_connections,
-        max_keepalive_connections=limits.max_keepalive_connections,
-        keepalive_expiry=limits.keepalive_expiry,
-    )
-    return cast(httpcore2.AsyncConnectionPool, pool)
-
-
-class _HttpcoreSyncAdapter(httpcore.NetworkBackend):
-    """Bridges an `httpcore2.NetworkBackend` into `egress.check_reachable_sync`."""
-
-    def __init__(self, backend: httpcore2.NetworkBackend) -> None:
-        self._backend = backend
-
-    @override
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: Any = None,
-    ) -> httpcore.NetworkStream:
-        try:
-            stream = self._backend.connect_tcp(
-                host,
-                port,
-                timeout=timeout,
-                local_address=local_address,
-                socket_options=socket_options,
-            )
-        except httpcore2.ConnectTimeout as error:
-            raise httpcore.ConnectTimeout(str(error)) from None
-        except httpcore2.ConnectError as error:
-            raise httpcore.ConnectError(str(error)) from None
-        return _HttpcoreSyncStreamAdapter(stream)
-
-
-class _HttpcoreSyncStreamAdapter(httpcore.NetworkStream):
-    def __init__(self, stream: httpcore2.NetworkStream) -> None:
-        self._stream = stream
-
-    @override
-    def close(self) -> None:
-        self._stream.close()
-
-
-class _AsyncNetworkAdapter(httpcore2.AsyncNetworkBackend):
-    """Wraps a sync `httpcore2.NetworkBackend` for `AsyncClient` tests."""
-
-    def __init__(self, backend: httpcore2.NetworkBackend) -> None:
-        self._backend = backend
-
-    @override
-    async def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: Any = None,
-    ) -> httpcore2.AsyncNetworkStream:
-        stream = self._backend.connect_tcp(
-            host,
-            port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
-        return _AsyncStreamAdapter(stream)
-
-    @override
-    async def sleep(self, seconds: float) -> None:
-        self._backend.sleep(seconds)
-
-
-class _AsyncStreamAdapter(httpcore2.AsyncNetworkStream):
-    def __init__(self, stream: httpcore2.NetworkStream) -> None:
-        self._stream = stream
-
-    @override
-    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return self._stream.read(max_bytes, timeout=timeout)
-
-    @override
-    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
-        self._stream.write(buffer, timeout=timeout)
-
-    @override
-    async def aclose(self) -> None:
-        self._stream.close()
-
-    @override
-    async def start_tls(
-        self,
-        ssl_context: ssl.SSLContext,
-        server_hostname: str | None = None,
-        timeout: float | None = None,
-    ) -> httpcore2.AsyncNetworkStream:
-        return _AsyncStreamAdapter(
-            self._stream.start_tls(ssl_context, server_hostname=server_hostname, timeout=timeout)
-        )
-
-    @override
-    def get_extra_info(self, info: str) -> Any:
-        return self._stream.get_extra_info(info)
-
-
-def _discard_env_custom_headers(client: anthropic.Client | anthropic.AsyncClient) -> None:
-    # `anthropic.Anthropic.__init__` unconditionally merges `ANTHROPIC_CUSTOM_HEADERS` into
-    # `_custom_headers`. Clear it here so that variable has no effect, and fail loudly if the
-    # SDK ever renames the attribute instead of letting env headers leak onto requests.
-    if not isinstance(getattr(client, "_custom_headers", None), Mapping):
-        raise LlmError("vante can't clear environment custom headers on this anthropic SDK")
+def _pin(client: openai.OpenAI | openai.AsyncOpenAI) -> None:
+    # `OPENAI_CUSTOM_HEADERS` is merged into `_custom_headers` by the SDK's constructor, and
+    # an Authorization among them is remembered as ambient. An organization or project of ""
+    # would still be sent as an empty header, while `None` given to the constructor would read
+    # OPENAI_ORG_ID and OPENAI_PROJECT_ID. Fail loudly if the SDK renames any of them, rather
+    # than let the environment reach a request.
+    for name in ("_custom_headers", "_ambient_authorizations", "organization", "project"):
+        if not hasattr(client, name):
+            raise LlmError(f"vante can't pin {name} on this openai SDK")
     client._custom_headers = {}
+    client._ambient_authorizations = frozenset()
+    client.organization = None
+    client.project = None
+
+
+class _KeylessOpenAI(openai.OpenAI):
+    """The SDK's client for a provider with ``auth = false``: requests carry no Authorization
+    header, which the SDK otherwise refuses to send."""
+
+    @override
+    def _validate_headers(self, headers: Any, custom_headers: Any) -> None:
+        return None
+
+
+class _KeylessAsyncOpenAI(openai.AsyncOpenAI):
+    """`_KeylessOpenAI` for async requests."""
+
+    @override
+    def _validate_headers(self, headers: Any, custom_headers: Any) -> None:
+        return None
+
+
+class _ProviderChatModel(ChatOpenAI):
+    """`ChatOpenAI` with vante's retry policy, and token counts a provider left out marked
+    as unreported (`UNREPORTED_TOKENS`).
+
+    A failed request is sent again only while `_retry_wait` allows it, and a response that
+    has begun is never sent again. With `show_reasoning`, reasoning text the endpoint returns
+    is kept under `REASONING`; otherwise it is dropped, as `ChatOpenAI` does.
+    """
+
+    show_reasoning: bool = False
+
+    @override
+    def _create_chat_result(
+        self,
+        response: dict[str, Any] | openai.BaseModel,
+        generation_info: dict[str, Any] | None = None,
+    ) -> ChatResult:
+        result = super()._create_chat_result(response, generation_info)
+        usage = (result.llm_output or {}).get("token_usage")
+        for generation in result.generations:
+            _mark_unreported(generation.message.response_metadata, usage)
+        if self.show_reasoning:
+            raw = (
+                response
+                if isinstance(response, dict)
+                else response.model_dump(
+                    exclude={"choices": {"__all__": {"message": {"parsed"}}}}, warnings=False
+                )
+            )
+            for generation, choice in zip(
+                result.generations, raw.get("choices") or (), strict=False
+            ):
+                _keep_reasoning(generation.message.additional_kwargs, choice.get("message"))
+        return result
+
+    @override
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict[str, Any],
+        default_chunk_class: type,
+        base_generation_info: dict[str, Any] | None,
+    ) -> ChatGenerationChunk | None:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation is not None:
+            _mark_unreported(generation.message.response_metadata, chunk.get("usage"))
+            if self.show_reasoning and (choices := chunk.get("choices")):
+                _keep_reasoning(generation.message.additional_kwargs, choices[0].get("delta"))
+        return generation
+
+    @override
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        retries = 0
+        while True:
+            try:
+                return super()._generate(messages, stop, run_manager, **kwargs)
+            except Exception as error:
+                wait = _retry_wait(error, retries)
+                if wait is None:
+                    raise
+            retries += 1
+            time.sleep(wait)
+
+    @override
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        retries = 0
+        while True:
+            try:
+                return await super()._agenerate(messages, stop, run_manager, **kwargs)
+            except Exception as error:
+                wait = _retry_wait(error, retries)
+                if wait is None:
+                    raise
+            retries += 1
+            await asyncio.sleep(wait)
+
+    @override
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        retries = 0
+        while True:
+            began = False
+            try:
+                for chunk in super()._stream(messages, stop, run_manager, **kwargs):
+                    began = True
+                    yield chunk
+                return
+            except Exception as error:
+                wait = None if began else _retry_wait(error, retries)
+                if wait is None:
+                    raise
+            retries += 1
+            time.sleep(wait)
+
+    @override
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        retries = 0
+        while True:
+            began = False
+            try:
+                async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                    began = True
+                    yield chunk
+                return
+            except Exception as error:
+                wait = None if began else _retry_wait(error, retries)
+                if wait is None:
+                    raise
+            retries += 1
+            await asyncio.sleep(wait)
+
+
+def _keep_reasoning(kwargs: dict[str, Any], message: object) -> None:
+    """Keep under `REASONING` in `kwargs` the reasoning text in `message`, a returned message
+    or a streamed delta."""
+    if not isinstance(message, Mapping):
+        return
+    for field in _REASONING_FIELDS:
+        text = message.get(field)
+        if isinstance(text, str) and text:
+            kwargs[REASONING] = text
+            return
+
+
+def _mark_unreported(metadata: dict[str, Any], usage: object) -> None:
+    """List in `metadata` the token counts `usage`, a provider's usage object, leaves out.
+
+    No usage object at all already gives no usage metadata, so there is nothing to mark.
+    """
+    if not isinstance(usage, Mapping) or not usage:
+        return
+    missing = [
+        field for field, reported in _TOKEN_FIELDS if not is_token_count(usage.get(reported))
+    ]
+    if missing:
+        metadata[UNREPORTED_TOKENS] = missing
+
+
+def _retry_wait(error: BaseException, retries: int) -> float | None:
+    """How long to wait before sending a request again after `error`, or `None` not to.
+
+    `retries` is how many times the request was already sent again. Only a refusal the
+    provider gave before working on the request (`_RETRIED_STATUSES`) or a connection that
+    was never established is retried; a timeout or a dropped connection may have reached the
+    provider, so it isn't.
+    """
+    if retries >= len(RETRY_WAIT):
+        return None
+    wait = RETRY_WAIT[retries]
+    for cause in error_chain(error):
+        if isinstance(cause, openai.APIStatusError):
+            if cause.status_code not in _RETRIED_STATUSES:
+                return None
+            asked = _retry_after(cause.response)
+            if asked is None:
+                return wait
+            return asked if asked <= MAX_RETRY_WAIT else None
+        if isinstance(cause, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.ProxyError)):
+            return wait
+    return None
+
+
+def error_chain(error: BaseException) -> Iterator[BaseException]:
+    """`error` and the exceptions it was raised from, outermost first."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _retry_after(response: httpx2.Response) -> float | None:
+    """The seconds a Retry-After header asks for; `None` without one or for an HTTP date."""
+    value = response.headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return max(seconds, 0.0)

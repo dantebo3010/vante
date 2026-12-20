@@ -30,12 +30,25 @@ from vante.adapters.base import AdapterRunError
 from vante.adapters.images import ImagesLockError
 from vante.adapters.manifest import ManifestError
 from vante.adapters.registry import Registry, UnknownAdapterError, bundled_registry
+from vante.approvals import (
+    LEAD_AGENT,
+    ApprovalError,
+    Approvals,
+    ProviderGate,
+    ProviderNotApproved,
+    provider_use,
+    sharing_warning,
+    trusted_providers,
+)
 from vante.blackboard import Blackboard, FinishedLead
 from vante.config import (
     Config,
     ConfigError,
+    ModelRole,
     check_project_config,
+    define_provider_advice,
     global_config_path,
+    lead_model_advice,
     load_config,
     setting_source,
 )
@@ -53,7 +66,6 @@ from vante.inspect import (
     render_investigations,
 )
 from vante.keys import (
-    PROVIDER_NAMES,
     provider_key_advice,
     providers_without_key,
     register_process_secrets,
@@ -71,6 +83,7 @@ from vante.project import (
     new_investigation,
     project_lock,
 )
+from vante.providers import provider_summaries
 from vante.redaction import process_redactor, redact_exception, redacting_errors
 from vante.runner import AdapterRunResult, RunnerError, run_adapter
 from vante.schema import EntityType, IdKind, RelationType, VanteId
@@ -156,6 +169,10 @@ ls = typer.Typer(help="Inspect entities, investigations, claims and evidence.")
 app.add_typer(ls, name="ls")
 tools = typer.Typer(no_args_is_help=True, help="List adapters, pull their images, show details.")
 app.add_typer(tools, name="tools")
+providers = typer.Typer(
+    no_args_is_help=True, help="Show LLM providers and approve them for the current project."
+)
+app.add_typer(providers, name="providers")
 dev = typer.Typer(no_args_is_help=True, help="Commands for developing vante.")
 app.add_typer(dev, name="dev", hidden=True)
 
@@ -206,7 +223,7 @@ def init(
     ] = Path(),
 ) -> None:
     """Create a project: its config, knowledge base and artifact store. Offers to run
-    `vante setup` first when no LLM provider key is configured."""
+    `vante setup` first when no lead model or no LLM provider key is configured."""
     try:
         check_project_target(directory)
     except ProjectError as error:
@@ -230,26 +247,34 @@ _SETUP_ERRORS = (ManifestError, ImagesLockError, ConfigError, OSError)
 
 
 def _offer_setup() -> None:
-    """Offer to run `vante setup` when no key resolves for a configured model's provider."""
+    """Offer to run `vante setup` when no lead model is configured, or no key resolves for a
+    configured model's provider."""
     try:
         config = load_config()
     except ConfigError:
         return  # `vante setup` and `vante doctor` say what is wrong with it
-    # Nothing in the offer stops `init`: it needs neither the key nor the images.
+    # Nothing in the offer stops `init`: it needs neither the model, the key nor the images.
     try:
-        missing = providers_without_key(config)
-        if not missing:
+        no_lead = config.models.lead is None
+        missing = [] if no_lead else providers_without_key(config)
+        if not no_lead and not missing:
             return
         if not interactive():
-            for provider in missing:
+            if no_lead:
                 typer.echo(
-                    f"No {PROVIDER_NAMES[provider]} API key is configured, so sessions can't "
-                    f"start; {provider_key_advice(provider)}"
+                    "No lead model is configured, so sessions can't start; "
+                    + lead_model_advice(str(global_config_path()))
+                )
+            for alias in missing:
+                typer.echo(
+                    f"No API key is configured for the provider {alias}, so sessions can't "
+                    f"start; {provider_key_advice(alias)}"
                 )
             return
-        if typer.confirm(
-            "No LLM provider key is configured. Run `vante setup` first?", default=True
-        ):
+        question = (
+            "No lead model is configured." if no_lead else "No LLM provider key is configured."
+        )
+        if typer.confirm(f"{question} Run `vante setup` first?", default=True):
             _run_setup()
         return
     except _SETUP_ERRORS as error:
@@ -709,6 +734,31 @@ def tools_list() -> None:
     Console().print(table)
 
 
+@providers.command("list")
+def providers_list() -> None:
+    """List the configured LLM providers: endpoint, where the key comes from (never the key),
+    transport, streaming, the roles that use each and where it is defined. Sends nothing."""
+    try:
+        config = _tools_config()
+    except ConfigError as error:
+        _fail(str(error))
+    summaries = provider_summaries(config)
+    if not summaries:
+        _echo(
+            "No providers are configured; run `vante setup`, or define [providers.<alias>] in "
+            f"{global_config_path()}"
+        )
+        return
+    for summary in summaries:
+        roles = ", ".join(summary.roles) or "no role"
+        _echo(f"{summary.alias}  {summary.base_url}")
+        _echo(f"  key: {summary.key}")
+        _echo(f"  transport: {summary.transport}")
+        _echo(f"  streaming: {'on' if summary.streaming else 'off'}")
+        _echo(f"  used by: {roles}")
+        _echo(f"  defined in: {summary.defined_in or 'unknown'}")
+
+
 @tools.command("pull")
 def tools_pull(
     names: Annotated[
@@ -858,9 +908,19 @@ _MARKS = {
 
 
 @app.command()
-def doctor() -> None:
+def doctor(
+    test_llm: Annotated[
+        bool,
+        typer.Option(
+            "--test-llm",
+            help="Also send each LLM provider in use one GET of its models list, to check the "
+            "endpoint is reachable and accepts the key. Never requests inference.",
+        ),
+    ] = False,
+) -> None:
     """Check what can run here, and why not: the container runtime, the project's mount,
-    images, egress profiles, adapters and specialists. Removes stale leftovers of earlier runs."""
+    images, egress profiles, the LLM configuration, adapters and specialists. Sends nothing to
+    an LLM provider unless --test-llm is given. Removes stale leftovers of earlier runs."""
     try:
         project, investigation = _config_dirs()
         config = load_config(project_dir=project, investigation_dir=investigation)
@@ -877,6 +937,7 @@ def doctor() -> None:
                 source=lambda key: setting_source(
                     key, project_dir=project, investigation_dir=investigation
                 ),
+                test_llm=test_llm,
             )
         )
     except (
@@ -897,6 +958,7 @@ def doctor() -> None:
         ("Egress profiles", report.egress),
         ("Leftovers", report.leftovers),
         ("LLM", report.llm),
+        ("LLM connection (--test-llm)", report.llm_connection),
         (
             f"Adapters, under the egress profile {config.egress.profile} ({selected})",
             report.adapters,
@@ -935,7 +997,8 @@ def _print_checks(console: Console, title: str | None, checks: Sequence[Check]) 
 
 
 class _TerminalPrompter:
-    """`vante setup` talking to the analyst in the terminal; `--yes` answers every question."""
+    """`vante setup` talking to the analyst in the terminal; `--yes` gives every yes-or-no
+    question its default answer."""
 
     def __init__(self, *, yes: bool) -> None:
         self._console = Console()
@@ -947,11 +1010,16 @@ class _TerminalPrompter:
     def say(self, line: str) -> None:
         _echo(line)
 
-    def confirm(self, question: str) -> bool:
+    def ask(self, question: str) -> str:
+        return str(typer.prompt(question))
+
+    def confirm(self, question: str, *, default: bool = True) -> bool:
         if self._yes:
-            typer.echo(f"{question} [Y/n]: y (--yes)")
-            return True
-        return typer.confirm(question, default=True)
+            typer.echo(
+                f"{question} [{'Y/n' if default else 'y/N'}]: {'y' if default else 'n'} (--yes)"
+            )
+            return default
+        return typer.confirm(question, default=default)
 
     def secret(self, question: str) -> str:
         return str(typer.prompt(question, hide_input=True))
@@ -962,36 +1030,38 @@ def setup(
     minimal: Annotated[
         bool, typer.Option("--minimal", help="Skip pulling the adapter images.")
     ] = False,
-    verify: Annotated[
+    test_llm: Annotated[
         bool,
         typer.Option(
-            "--verify/--no-verify",
-            help="Check a new API key with the provider before storing it.",
+            "--test-llm",
+            help="Check the connection to each LLM provider in use without asking: one GET of "
+            "its models list, never a prompt. Setup saves the settings whatever it finds.",
         ),
-    ] = True,
+    ] = False,
     yes: Annotated[
         bool,
         typer.Option(
             "--yes",
             "-y",
-            help="Answer yes to every question, for scripts. It still asks at the terminal for "
-            "a key that isn't configured; to give a script the key, set it in "
-            "VANTE_PROVIDERS__<PROVIDER>__API_KEY instead.",
+            help="Give every yes-or-no question its default answer, for scripts; that never "
+            "opts into the connection check. It still asks at the terminal for a provider, "
+            "model or key that isn't configured; to script them, set VANTE_PROVIDERS__<ALIAS>__"
+            "BASE_URL, VANTE_PROVIDERS__<ALIAS>__API_KEY and VANTE_MODELS__LEAD instead.",
         ),
     ] = False,
 ) -> None:
-    """Get this machine ready: check the container runtime, pull the adapter images, store the
-    LLM provider's API key in the OS keychain and write default models to the global config.
-    Safe to run again: it only asks about what isn't done yet."""
+    """Get this machine ready: check the container runtime, pull the adapter images, configure
+    an LLM provider and the lead model if none is configured, and store the provider's API key
+    in the OS keychain. Safe to run again: it only asks about what isn't done yet."""
     try:
-        ready = _run_setup(minimal=minimal, verify=verify, yes=yes)
+        ready = _run_setup(minimal=minimal, test_llm=test_llm, yes=yes)
     except _SETUP_ERRORS as error:
         _fail(str(error))
     if not ready:
         raise typer.Exit(1)
 
 
-def _run_setup(*, minimal: bool = False, verify: bool = True, yes: bool = False) -> bool:
+def _run_setup(*, minimal: bool = False, test_llm: bool = False, yes: bool = False) -> bool:
     """Run `vante setup` in the terminal and say whether this machine is ready; raises one of
     `_SETUP_ERRORS` when setup can't go on."""
     config = load_config()
@@ -1002,13 +1072,77 @@ def _run_setup(*, minimal: bool = False, verify: bool = True, yes: bool = False)
         config=config,
         global_config=global_config_path(),
         minimal=minimal,
-        verify=verify,
+        test_llm=test_llm,
     )
     if ready:
         Console().print(Text("vante is ready.", style="green"))
     else:
         Console().print(Text("Setup isn't finished; see what failed above.", style="red"))
     return ready
+
+
+@providers.command("approvals")
+def providers_approvals() -> None:
+    """List the provider approvals of the current project."""
+    try:
+        project = find_project(Path.cwd())
+        config = load_config(project_dir=project)
+        approvals = Approvals().for_project(project)
+    except (ProjectError, ConfigError, ApprovalError) as error:
+        _fail(str(error))
+    if not approvals:
+        _echo(f"No provider approvals for the project {project}.")
+        return
+    _echo(f"Provider approvals for the project {project}:")
+    for approval in approvals:
+        provider = config.providers.get(approval.alias)
+        note = ""
+        if provider is None:
+            note = " (no longer defined)"
+        elif provider.base_url != approval.endpoint:
+            note = f" (now points to {provider.base_url}, so vante asks again)"
+        _echo(f"  {approval.alias}  {approval.endpoint}  approved {approval.approved_at}{note}")
+
+
+@providers.command("approve")
+def providers_approve(
+    name: Annotated[str, typer.Argument(help="The provider alias to approve, e.g. openrouter.")],
+) -> None:
+    """Approve one provider for the current project, for example ahead of unattended work."""
+    try:
+        project = find_project(Path.cwd())
+        config = load_config(project_dir=project)
+        provider = config.providers.get(name)
+        if provider is None:
+            _fail(f"no provider named {name!r} is defined; {define_provider_advice(name)}")
+        if (name, provider.base_url) in trusted_providers(config):
+            _echo(
+                f"{name} ({provider.base_url}) is a trusted provider: your global role "
+                "defaults select it, so it needs no approval."
+            )
+            return
+        Approvals().approve(project, name, provider.base_url)
+    except (ProjectError, ConfigError, ApprovalError) as error:
+        _fail(str(error))
+    _echo(f"Approved {name} ({provider.base_url}) for the project {project}.")
+    _echo(sharing_warning())
+    _echo(f"To withdraw it, run `vante providers revoke {name}`.")
+
+
+@providers.command("revoke")
+def providers_revoke(
+    name: Annotated[str, typer.Argument(help="The provider alias to revoke, e.g. openrouter.")],
+) -> None:
+    """Withdraw the current project's approval of one provider."""
+    try:
+        project = find_project(Path.cwd())
+        removed = Approvals().revoke(project, name)
+    except (ProjectError, ApprovalError) as error:
+        _fail(str(error))
+    if removed:
+        _echo(f"Revoked the approval of {name} for the project {project}.")
+    else:
+        _echo(f"{name} has no approval for the project {project}; nothing to revoke.")
 
 
 def dev_run_transport() -> httpx.AsyncBaseTransport | None:
@@ -1265,6 +1399,17 @@ def dev_chat(
                 await store.get_investigation(investigation)
                 inv_dir = project / INVESTIGATIONS_DIR / investigation
                 config, capabilities = await _capabilities(project, inv_dir, adapter_registry())
+                # Unattended: no one can approve a provider here, so the gate fails closed.
+                await ProviderGate(project, trusted=trusted_providers(config)).clear(
+                    provider_use(
+                        config,
+                        ModelRole.LEAD,
+                        purpose=LEAD_AGENT,
+                        source=lambda key: setting_source(
+                            key, project_dir=project, investigation_dir=inv_dir
+                        ),
+                    )
+                )
                 return await chat_turn(
                     store=store,
                     investigation=investigation,
@@ -1280,6 +1425,8 @@ def dev_chat(
     except (
         LeadAgentError,
         LlmError,
+        ProviderNotApproved,
+        ApprovalError,
         SpecialistError,
         UnknownSpecialistError,
         ManifestError,

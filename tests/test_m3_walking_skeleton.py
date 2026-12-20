@@ -13,11 +13,11 @@ import keyring
 import pytest
 from fake_containers import FakeContainerCli
 from fake_llm import ScriptedCall, ScriptedChatModel, ScriptedTurn
-from fake_provider import FakeProvider
+from fake_provider import FakeEndpoint
 from fake_terminal import create_pipe_input
 from rich.console import Console
 from test_adapters_dns import RESOLVER, replay_fixtures
-from test_cli_setup import ACCOUNT, KEY
+from test_cli_setup import ACCOUNT, GLOBAL, KEY
 from test_m2_walking_skeleton import FOUND_UNDER_EXAMPLE_COM, SUBFINDER, registry, subfinder_image
 from test_session import PullAnswer
 from typer.testing import CliRunner
@@ -113,9 +113,12 @@ def supervised_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedChatModel
 ) -> dict[str, Any]:
     for name in list(os.environ):
-        if name.startswith(("VANTE_", "ANTHROPIC_")):
+        if name.startswith(("VANTE_", "OPENAI_", "AZURE_OPENAI_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    global_config = tmp_path / "xdg" / "vante" / "config.toml"
+    global_config.parent.mkdir(parents=True)
+    global_config.write_text(GLOBAL)
     monkeypatch.setenv("VANTE_DNS__RESOLVER", RESOLVER)
     monkeypatch.setattr(cli, "dev_run_transport", lambda: httpx.MockTransport(replay_fixtures))
     containers = FakeContainerCli(stdout=subfinder_image(tmp_path), missing_images={SUBFINDER})
@@ -126,8 +129,8 @@ def supervised_loop(
     monkeypatch.chdir(project)
 
     with monkeypatch.context() as setup:
-        FakeProvider().install(setup)
-        invoke("setup", "--minimal", stdin=f"{KEY}\n")
+        FakeEndpoint().install(setup)
+        invoke("setup", "--minimal", "--test-llm", stdin=f"{KEY}\n")
     assert keyring.get_password("vante", ACCOUNT) == KEY
     invoke("init")
     invoke(
