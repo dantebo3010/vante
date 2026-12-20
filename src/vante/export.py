@@ -8,8 +8,10 @@ come in the order shown below and keys inside `attributes` are sorted, every
 list is oldest first (in vante ID order) except an investigation's `seeds`,
 which keep the order they were added in, vante IDs are strings such as `e1`,
 `v2` or `c3`, and times are ISO 8601 in UTC with a `Z`. `export_version`
-changes whenever the shape changes in a way a reader could notice; this is
-version 1:
+changes when readers must adapt to an incompatible format. Adding `lead` keeps
+version 1 because all existing fields retain their meaning. Older exports omit
+`lead` (unknown). An explicit null means the run was made outside a lead,
+as with `vante dev run`.
 
 ```
 {
@@ -25,7 +27,7 @@ version 1:
     {"id", "kind": "adapter_run", "recorded_at", "investigation", "adapter",
      "adapter_version", "contract_version", "image_digest" (null for a native
      adapter), "command", "started_at", "ended_at", "egress", "endpoint",
-     "exit_status", "artifacts": [{"sha256", "media_type"}]}
+     "exit_status", "artifacts": [{"sha256", "media_type"}], "lead": lead ID or null}
   ],
   "claims": [{"id", "status": "proposed" | "confirmed" | "rejected",
               "asserts": {"kind": "entity", "type", "value", "attributes"}
@@ -54,7 +56,7 @@ XML 1.0 are replaced with `U+FFFD`.
 import json
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -232,7 +234,10 @@ def _document(snapshot: Snapshot) -> dict[str, object]:
         "entities": [serialize_entity(entity) for entity in snapshot.entities],
         "redirects": {str(old): str(new) for old, new in snapshot.redirects.items()},
         "relations": [serialize_relation(relation) for relation in snapshot.relations],
-        "evidence": [serialize_evidence(evidence) for evidence in snapshot.evidence],
+        "evidence": [
+            serialize_evidence(evidence, run_leads=snapshot.run_leads)
+            for evidence in snapshot.evidence
+        ],
         "claims": [serialize_claim(claim) for claim in snapshot.claims],
     }
 
@@ -263,8 +268,10 @@ def serialize_entity(entity: StoredEntity) -> dict[str, object]:
     }
 
 
-def serialize_evidence(evidence: Evidence) -> dict[str, object]:
-    """Serialize an evidence record to its JSON dict representation, redacting endpoints."""
+def serialize_evidence(
+    evidence: Evidence, *, run_leads: Mapping[VanteId, VanteId] | None = None
+) -> dict[str, object]:
+    """Redact endpoints and include the run's lead when given the export snapshot's links."""
     record = evidence.record
     common = {
         "id": str(evidence.id),
@@ -273,7 +280,7 @@ def serialize_evidence(evidence: Evidence) -> dict[str, object]:
     }
     if isinstance(record, AnalystInput):
         return common | {"investigation": record.investigation, "description": record.description}
-    return common | {
+    result: dict[str, object] = common | {
         "investigation": record.investigation,
         "adapter": record.adapter,
         "adapter_version": record.adapter_version,
@@ -291,6 +298,10 @@ def serialize_evidence(evidence: Evidence) -> dict[str, object]:
             for artifact in record.artifacts
         ],
     }
+    if run_leads is not None:
+        lead = run_leads.get(evidence.id)
+        result["lead"] = str(lead) if lead is not None else None
+    return result
 
 
 def serialize_relation(relation: StoredRelation) -> dict[str, object]:
