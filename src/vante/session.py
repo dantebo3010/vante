@@ -72,11 +72,13 @@ from vante.blackboard import Blackboard, FinishedLead, hold_reason, scope_refusa
 from vante.claim_review import (
     UNKNOWN_ORIGIN,
     assertion,
+    blocked_claims,
     blocked_reason,
     decision,
     endpoint_label,
     endpoint_state,
     endpoints,
+    fact_label,
     origin,
     rejected_endpoints,
 )
@@ -103,7 +105,7 @@ from vante.project import (
 )
 from vante.providers import ModelInUse, model_route, models_in_use, remote_when_mixed
 from vante.redaction import process_redactor, sync_redactor
-from vante.schema import IdKind, Scope, VanteId
+from vante.schema import IdKind, RelationType, Scope, VanteId
 from vante.specialists import (
     AdapterState,
     Specialist,
@@ -113,6 +115,7 @@ from vante.specialists import (
 from vante.store import (
     Actor,
     AnalystInput,
+    Claim,
     ClaimStatus,
     Evidence,
     InvalidTransitionError,
@@ -121,6 +124,7 @@ from vante.store import (
     LeadState,
     Store,
     StoredEntity,
+    StoreError,
     Transaction,
     UnknownIdError,
     UsageRecord,
@@ -177,6 +181,8 @@ _COMMAND_HELP: tuple[tuple[str, str, str], ...] = (
         "/claims [all|confirmed|rejected|<c-id>]",
         "List project claims (proposed by default) or inspect one claim",
     ),
+    ("/confirm", "/confirm <c-id>", "Confirm one proposed claim; it starts no work"),
+    ("/reject", "/reject <c-id> [reason]", "Reject one proposed claim with an optional reason"),
     (
         "/usage",
         "/usage [models|<l-id>]",
@@ -194,8 +200,6 @@ _COMMAND_HELP: tuple[tuple[str, str, str], ...] = (
 _CLAIMS_USAGE = "/claims [all|confirmed|rejected|<claim-id>]"
 
 _FUTURE_MILESTONE_COMMANDS: Mapping[str, str] = {
-    "/confirm": "M4 (Analyst control and knowledge management)",
-    "/reject": "M4 (Analyst control and knowledge management)",
     "/graph": "M5 (Graph view and reports)",
     "/report": "M5 (Graph view and reports)",
 }
@@ -468,6 +472,8 @@ class Session:
             "/entity": self._cmd_entity,
             "/seed": self._cmd_seed,
             "/claims": self._cmd_claims,
+            "/confirm": self._cmd_confirm,
+            "/reject": self._cmd_reject,
             "/status": self._cmd_status,
             "/usage": self._cmd_usage,
             "/help": self._cmd_help,
@@ -912,7 +918,11 @@ class Session:
     async def dispatch_command(self, line: str) -> bool:
         """Dispatch a slash command. Returns `False` when the session should exit."""
         try:
-            parts = shlex.split(line)
+            # Rejection reasons are free text. Preserve punctuation and internal
+            # whitespace so the audit log can redact the original input.
+            parts = line.split(maxsplit=2)
+            if not parts or parts[0].lower() != "/reject":
+                parts = shlex.split(line)
         except ValueError as error:
             self.echo(f"Invalid command syntax: {error}", style="red")
             return True
@@ -1456,13 +1466,99 @@ class Session:
         self.print(table)
         return True
 
-    async def _show_claim(self, text: str) -> bool:
+    async def _cmd_confirm(self, args: list[str]) -> bool:
+        if len(args) != 1:
+            self.echo("Usage: /confirm <claim-id> (one claim at a time)", style="red")
+            return True
+        found = await self._proposed_claim(args[0])
+        if found is None:
+            return True
+        claim, every_claim = found
+        if claim.asserts.type is RelationType.SAME_AS:
+            self.echo(
+                f"{claim.id} asserts same_as. Merging needs a preview of both entities, "
+                "which vante doesn't show yet, so it stays proposed.",
+                style="yellow",
+            )
+            return True
+        rejected = rejected_endpoints(claim, every_claim)
+        if rejected:
+            self.echo(f"{claim.id} is {blocked_reason(rejected)}.", style="red")
+            return True
+        try:
+            async with self.store.write() as tx:
+                confirmed = await tx.confirm_claim(claim.id, investigation=self.investigation)
+        except StoreError as error:
+            self.echo(f"{claim.id}: {error}", style="red")
+            return True
+        summary = await self._assertion(confirmed, every_claim)
+        self.echo(
+            f"Confirmed {confirmed.id} ({summary}) in {self.investigation}: "
+            f"{fact_label(confirmed)}. Confirming adds no seed and starts no work.",
+            style="green",
+        )
+        return True
+
+    async def _cmd_reject(self, args: list[str]) -> bool:
+        if not args:
+            self.echo("Usage: /reject <claim-id> [reason]", style="red")
+            return True
+        found = await self._proposed_claim(args[0])
+        if found is None:
+            return True
+        claim, every_claim = found
+        reason = args[1] if len(args) > 1 else None
+        try:
+            async with self.store.write() as tx:
+                rejected = await tx.reject_claim(
+                    claim.id, investigation=self.investigation, reason=reason
+                )
+        except StoreError as error:
+            self.echo(f"{claim.id}: {error}", style="red")
+            return True
+        summary = await self._assertion(rejected, every_claim)
+        self.echo(f"Rejected {rejected.id} ({summary}).")
+        for dependent in blocked_claims(rejected.id, every_claim):
+            self.echo(f"{dependent} is now {blocked_reason([rejected.id])}.", style="yellow")
+        return True
+
+    async def _proposed_claim(self, text: str) -> tuple[Claim, dict[VanteId, Claim]] | None:
+        """The proposed claim `text` names, with every claim, or `None` after saying why not."""
+        parsed = self._claim_id(text)
+        if parsed is None:
+            return None
+        every_claim = {claim.id: claim for claim in await self.store.claims()}
+        claim = every_claim.get(parsed)
+        if claim is None:
+            self.echo(f"No claim {parsed}. Use /claims to list proposed claims.", style="red")
+            return None
+        if claim.status is not ClaimStatus.PROPOSED:
+            self.echo(
+                f"{claim.id} was already {claim.status.value}; a decision can't be changed.",
+                style="red",
+            )
+            return None
+        return claim, every_claim
+
+    async def _assertion(self, claim: Claim, every_claim: Mapping[VanteId, Claim]) -> str:
+        entities = await self._load_entities(
+            endpoint for endpoint in endpoints(claim) if endpoint.kind is IdKind.ENTITY
+        )
+        return assertion(claim, every_claim, entities)
+
+    def _claim_id(self, text: str) -> VanteId | None:
         try:
             parsed = VanteId.parse(text)
         except ValueError:
             parsed = None
         if parsed is None or parsed.kind is not IdKind.CLAIM:
             self.echo(f"{text!r} is not a claim ID; claim IDs look like c7", style="red")
+            return None
+        return parsed
+
+    async def _show_claim(self, text: str) -> bool:
+        parsed = self._claim_id(text)
+        if parsed is None:
             return True
         # Load every piece of store data before printing so background output can't interleave.
         every_claim = {claim.id: claim for claim in await self.store.claims()}
@@ -1470,6 +1566,7 @@ class Session:
         if claim is None:
             self.echo(f"No claim {parsed}. Use /claims all to list claims.", style="red")
             return True
+        audit = await self.store.claim_decision(claim.id)
         evidence_list = [await self.store.get_evidence(ev) for ev in claim.evidence]
         entities = await self._load_entities(
             endpoint for endpoint in endpoints(claim) if endpoint.kind is IdKind.ENTITY
@@ -1511,7 +1608,7 @@ class Session:
             rejected = rejected_endpoints(claim, every_claim)
             if rejected:
                 self.echo(blocked_reason(rejected).capitalize() + ".", style="yellow")
-        self.echo(f"Decision: {decision(claim)}")
+        self.echo(f"Decision: {decision(claim, audit)}")
         return True
 
     async def _cmd_status(self, args: list[str]) -> bool:

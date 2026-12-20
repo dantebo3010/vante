@@ -352,7 +352,7 @@ def _claim(project: Path, *, decide: str | None) -> VanteId:
                 evidence=[evidence],
             )
             if decide == "reject":
-                await tx.reject_claim(claim.id)
+                await tx.reject_claim(claim.id, investigation="chat")
             elif decide == "confirm":
                 await tx.confirm_claim(claim.id, investigation="chat")
         return claim.id
