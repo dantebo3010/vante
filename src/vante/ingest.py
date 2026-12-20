@@ -45,6 +45,7 @@ from datetime import datetime
 from pathlib import Path
 
 from vante.adapters.base import AdapterManifest, InputEntity, redact_url
+from vante.redaction import Redactor
 from vante.schema import (
     CONTRACT_VERSION,
     ArtifactRecord,
@@ -59,9 +60,11 @@ from vante.schema import (
     RefEndpoint,
     RelationRecord,
     RelationType,
+    SubjectOutcomeRecord,
     VanteId,
     is_allowed_relation,
 )
+from vante.schema.entities import PLATFORM_DISPLAY_NAMES
 from vante.store import (
     AdapterRun,
     ArtifactChangedError,
@@ -138,13 +141,14 @@ class AdapterRunSummary:
     `new_entities` were created by the run. `merged_entities` already existed:
     a hard identifier the run returned was merged into them. Both are in the
     order the run first returned them. `claims` are the claims it proposed,
-    claimed entities first, then claimed relations.
+    including identity conflicts between registry matches.
     """
 
     evidence: VanteId
     new_entities: tuple[VanteId, ...]
     merged_entities: tuple[VanteId, ...]
     claims: tuple[VanteId, ...]
+    outcomes: tuple[SubjectOutcomeRecord, ...] = ()
 
 
 type AfterIngest = Callable[[Transaction, AdapterRunSummary], Awaitable[None]]
@@ -170,7 +174,7 @@ async def ingest(
     its writes commit or roll back with the run's. Ingest itself proposes no leads.
     """
     try:
-        batch = _Batch(run)
+        batch = _Batch(run, store.redactor)
         async with aclosing(_numbered(records)) as numbered:
             async for line, record in numbered:
                 batch.add(line, record)
@@ -230,7 +234,9 @@ class _Batch:
     """One adapter run's records: checked as they are added, then written together."""
 
     run: AdapterRunMetadata
+    redactor: Redactor
     header: HeaderRecord | None = None
+    outcomes: dict[VanteId, SubjectOutcomeRecord] = field(default_factory=dict)
     refs: dict[str, _Ref] = field(default_factory=dict)
     entities: list[EntityRecord] = field(default_factory=list)
     relations: list[tuple[int, RelationRecord]] = field(default_factory=list)
@@ -260,6 +266,12 @@ class _Batch:
                 self.entity_claims.append((record, entity))
             case ClaimRecord(asserts=ClaimedRelationRecord() as relation):
                 self.relation_claims.append((line, record, relation))
+            case SubjectOutcomeRecord():
+                if record.subject not in {e.id for e in self.run.inputs}:
+                    raise IngestError(line, f"{record.subject} is not an input entity of this run")
+                if record.subject in self.outcomes:
+                    raise IngestError(line, f"duplicate outcome for {record.subject}")
+                self.outcomes[record.subject] = record
             case ArtifactRecord():
                 self.artifacts.append((line, record))
 
@@ -283,6 +295,15 @@ class _Batch:
             )
 
     def _define(self, line: int, entity: EntityRecord, *, claimed: bool) -> None:
+        if entity.type in (EntityType.PLATFORM, EntityType.ACCOUNT) or entity.identifiers:
+            # Case folding can hide an echoed secret from the store's redactor.
+            values = (
+                (*entity.identifiers, *entity.normalized_identifiers)
+                if entity.identifiers
+                else (entity.value, entity.normalized_key or "")
+            )
+            if any(self.redactor.redact_text(v) != v for v in values):
+                raise IngestError(line, "an identifier contains a configured secret")
         if entity.ref in self.refs:
             raise IngestError(
                 line,
@@ -402,6 +423,7 @@ class _Batch:
                 new_entities=tuple(writer.new),
                 merged_entities=tuple(writer.merged),
                 claims=tuple(writer.claims),
+                outcomes=tuple(self.outcomes.values()),
             )
             if after is not None:
                 await after(tx, summary)
@@ -421,6 +443,7 @@ class _Batch:
             egress=run.egress,
             endpoint=None if run.endpoint is None else redact_url(run.endpoint),
             exit_status=run.exit_status,
+            outcomes=tuple(self.outcomes.values()),
             artifacts=artifacts,
         )
 
@@ -438,7 +461,22 @@ class _Writer:
         self.claims: list[VanteId] = []
 
     async def entity(self, record: EntityRecord) -> None:
-        stored = await self._tx.upsert_entity(_entity(record), evidence=self._evidence)
+        if record.identifiers:
+            stored, conflicts = await self._tx.upsert_registry_entity(
+                record, evidence=self._evidence
+            )
+            for other in conflicts:
+                claim = await self._tx.propose_claim(
+                    Relation(RelationType.SAME_AS, stored.id, other),
+                    investigation=self._investigation,
+                    confidence=0.5,
+                    rationale="The registry record links identifiers held by separate entities.",
+                    evidence=[self._evidence],
+                )
+                if claim.id not in self.claims:
+                    self.claims.append(claim.id)
+        else:
+            stored = await self._tx.upsert_entity(_entity(record), evidence=self._evidence)
         self._ids[record.ref] = stored.id
         if stored.id not in self.new and stored.id not in self.merged:
             # The run's evidence was recorded in this transaction, so an entity
@@ -458,8 +496,18 @@ class _Writer:
     async def claim(
         self, claim: ClaimRecord, asserts: EntityRecord | ClaimedRelationRecord
     ) -> None:
+        assertion = (
+            _entity(asserts) if isinstance(asserts, EntityRecord) else self.relation(asserts)
+        )
+        if (
+            isinstance(assertion, Relation)
+            and assertion.type is RelationType.SAME_AS
+            and assertion.source == assertion.target
+        ):
+            # Two distinct refs can now resolve to one registry owner.
+            return
         proposed = await self._tx.propose_claim(
-            _entity(asserts) if isinstance(asserts, EntityRecord) else self.relation(asserts),
+            assertion,
             investigation=self._investigation,
             confidence=claim.confidence,
             rationale=claim.rationale,
@@ -475,7 +523,12 @@ class _Writer:
 
 def _entity(record: EntityRecord) -> Entity:
     """The entity an entity record names, without its ref."""
-    return Entity(type=record.type, value=record.value, attributes=record.attributes)
+    value, attributes = record.value, record.attributes
+    if record.type in (EntityType.PLATFORM, EntityType.ACCOUNT):
+        value = record.normalized_key or value
+        if record.type is EntityType.PLATFORM and value in PLATFORM_DISPLAY_NAMES:
+            attributes = {**attributes, "display_name": PLATFORM_DISPLAY_NAMES[value]}
+    return Entity(type=record.type, value=value, attributes=attributes)
 
 
 def _sha256(file: Path) -> str:

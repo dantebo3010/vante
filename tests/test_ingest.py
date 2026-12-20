@@ -29,6 +29,7 @@ from vante.schema import (
     RelationRecord,
     RelationType,
     VanteId,
+    parse_record,
 )
 from vante.store import (
     AdapterRun,
@@ -52,7 +53,16 @@ MANIFEST = AdapterManifest(
     name="fake",
     version="1.2.3",
     accepts=frozenset({EntityType.DOMAIN}),
-    produces=frozenset({EntityType.DOMAIN, EntityType.IP, EntityType.EMAIL, EntityType.PERSON}),
+    produces=frozenset(
+        {
+            EntityType.DOMAIN,
+            EntityType.IP,
+            EntityType.EMAIL,
+            EntityType.PERSON,
+            EntityType.PLATFORM,
+            EntityType.ORGANIZATION,
+        }
+    ),
     scope=Scope.PASSIVE,
     batch=True,
     timeout=timedelta(minutes=1),
@@ -887,3 +897,153 @@ async def test_a_same_as_claim_from_an_entity_to_itself_is_refused(
 
     assert error.line == 3
     assert "same_as needs two different entities" in str(error)
+
+
+async def test_registry_matches_conflicts_and_confirmation(
+    store: Store, artifact_dir: Path
+) -> None:
+    async def report(*ids: str) -> AdapterRunSummary:
+        record = EntityRecord(ref="p", type=EntityType.PERSON, value="Jane", identifiers=ids)
+        return await ingest(store, metadata(), [header("1.2"), record], artifact_dir=artifact_dir)
+
+    (first,) = (await report("gb-coh-officer:Ab")).new_entities
+    (second,) = (await report("gb-coh-officer:ab")).new_entities
+    assert (await report("gb-coh-officer:Ab", "gb-coh-officer:Cd")).merged_entities == (first,)
+    clash = await report("gb-coh-officer:ab", "gb-coh-officer:Cd")
+    assert clash.merged_entities == (first,)
+    assert clash.evidence in (await store.get_entity(first)).evidence
+    assert clash.evidence not in (await store.get_entity(second)).evidence
+    (claim,) = clash.claims
+    assert (await store.get_claim(claim)).evidence == (clash.evidence,)
+    preview = await store.merge_preview(claim)
+    async with store.write() as tx:
+        await tx.confirm_claim(claim, investigation=INVESTIGATION, merge=preview)
+    assert (await store.get_entity(second)).identifiers == (
+        "gb-coh-officer:Ab",
+        "gb-coh-officer:Cd",
+        "gb-coh-officer:ab",
+    )
+    assert (await report("gb-coh-officer:ab")).merged_entities == (first,)
+
+
+async def test_partial_run_keeps_distinct_subject_outcomes(
+    store: Store, artifact_dir: Path
+) -> None:
+    a = await seed(store, EntityType.DOMAIN, "a.test")
+    b = await seed(store, EntityType.DOMAIN, "b.test")
+    failed = parse_record('{"kind":"outcome","subject":"e1","status":"failed"}')
+    limited = parse_record('{"kind":"outcome","subject":"e2","status":"rate_limited"}')
+    summary = await ingest(
+        store, metadata((a, b)), [header(), failed, limited, ACME], artifact_dir=artifact_dir
+    )
+    assert summary.new_entities
+    assert summary.outcomes == (failed, limited)
+    run = (await store.get_evidence(summary.evidence)).record
+    assert isinstance(run, AdapterRun)
+    assert run.outcomes == summary.outcomes
+    await refused(store, metadata((a,)), [header(), limited], artifact_dir)
+    await refused(store, metadata((a,)), [header(), failed, failed], artifact_dir)
+
+
+async def test_platform_and_registry_exports(
+    store: Store, artifact_dir: Path, tmp_path: Path
+) -> None:
+    import json
+
+    from vante.export import export_graphml, export_json
+
+    records: list[ContractRecord] = [
+        header(),
+        EntityRecord(ref="x", type=EntityType.PLATFORM, value="X.com"),
+        EntityRecord(ref="twitter", type=EntityType.PLATFORM, value="Twitter"),
+        EntityRecord(ref="email", type=EntityType.EMAIL, value="a@example.com"),
+        RelationRecord(type=RelationType.HAS_ACCOUNT_ON, source=ref("email"), target=ref("x")),
+        EntityRecord(
+            ref="org", type=EntityType.ORGANIZATION, value="Acme", identifiers=("gb-coh:123",)
+        ),
+    ]
+    summary = await ingest(store, metadata(), records, artifact_dir=artifact_dir)
+    assert len(summary.new_entities) == 3
+    project = tmp_path / "project"
+    graph = json.loads(await export_json(project))
+    platform, _, org = graph["entities"]
+    assert platform["value"] == "twitter"
+    assert platform["attributes"]["display_name"] == "X"
+    assert org["identifiers"] == ["gb-coh:00000123"]
+    assert graph["relations"][0]["type"] == "has_account_on"
+    xml = await export_graphml(project)
+    assert all(value in xml for value in ("platform", "has_account_on", "gb-coh:00000123"))
+
+
+async def test_registry_matches_are_scoped_by_type_and_claim_each_other_owner(
+    store: Store, artifact_dir: Path
+) -> None:
+    def officer(name: str, *ids: str) -> EntityRecord:
+        return EntityRecord(ref=name, type=EntityType.ORGANIZATION, value=name, identifiers=ids)
+
+    a, b, c = ("gb-coh-officer:A", "gb-coh-officer:B", "gb-coh-officer:C")
+    prior = await ingest(
+        store,
+        metadata(),
+        [
+            header(),
+            EntityRecord(ref="p", type=EntityType.PERSON, value="Jane", identifiers=(a,)),
+            officer("one", a),
+            officer("two", b),
+            officer("three", c),
+        ],
+        artifact_dir=artifact_dir,
+    )
+    _, oldest, second, third = prior.new_entities
+    result = await ingest(
+        store, metadata(), [header(), officer("link", c, b, a)], artifact_dir=artifact_dir
+    )
+    assert result.merged_entities == (oldest,)
+    assert [(await store.get_claim(i)).asserts for i in result.claims] == [
+        Relation(RelationType.SAME_AS, oldest, second),
+        Relation(RelationType.SAME_AS, oldest, third),
+    ]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        EntityRecord(ref="x", type=EntityType.PLATFORM, value="AbCdEfGh"),
+        EntityRecord(
+            ref="org",
+            type=EntityType.ORGANIZATION,
+            value="Acme",
+            identifiers=("rir-org:arin:AbCdEfGh",),
+        ),
+    ],
+)
+async def test_identifier_normalization_cannot_hide_a_secret(
+    tmp_path: Path, artifact_dir: Path, record: EntityRecord
+) -> None:
+    from vante.redaction import Redactor
+
+    async with await Store.open(tmp_path, redactor=Redactor({"keys.example": "AbCdEfGh"})) as store:
+        async with store.write() as tx:
+            await tx.add_investigation(INVESTIGATION)
+        error = await refused(store, metadata(), [header(), record], artifact_dir)
+        assert "AbCdEfGh" not in str(error)
+
+
+async def test_registry_reuse_makes_a_same_as_claim_redundant(
+    store: Store, artifact_dir: Path
+) -> None:
+    company = EntityRecord(
+        ref="org", type=EntityType.ORGANIZATION, value="Acme", identifiers=("gb-coh:123",)
+    )
+    prior = await ingest(store, metadata(), [header(), company], artifact_dir=artifact_dir)
+    subject = InputEntity(id=prior.new_entities[0], type=company.type, value=company.value)
+    claim = claimed(
+        ClaimedRelationRecord(
+            type=RelationType.SAME_AS, source=IdEndpoint(id=subject.id), target=ref("org")
+        )
+    )
+    result = await ingest(
+        store, metadata((subject,)), [header(), company, claim], artifact_dir=artifact_dir
+    )
+    assert result.merged_entities == (subject.id,)
+    assert result.claims == ()

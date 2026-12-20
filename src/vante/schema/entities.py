@@ -38,6 +38,7 @@ class EntityType(StrEnum):
     - `person`: a human's name. Soft.
     - `organization`: a company, agency or group's name. Soft.
     - `username`: a bare handle without a platform, e.g. `jdoe`.
+    - `platform`: the stable platform name, e.g. `twitter`.
     - `account`: one platform's account as `<platform>:<account ID>`, e.g. `github:12345`.
     - `email`: an email address.
     - `phone`: a phone number in E.164 form, e.g. `+14155550123`.
@@ -50,12 +51,13 @@ class EntityType(StrEnum):
     - `document`: a document or captured page, by its title or name. Soft.
 
     Every type but the soft ones is a hard identifier with a `normalized_key`.
-    Soft entities are merged only when the analyst confirms a `same_as` claim.
+    Soft entities can also match by registry identifier (ADR-0035).
     """
 
     PERSON = "person"
     ORGANIZATION = "organization"
     USERNAME = "username"
+    PLATFORM = "platform"
     ACCOUNT = "account"
     EMAIL = "email"
     PHONE = "phone"
@@ -278,6 +280,54 @@ def normalize_username(value: str) -> str:
     return handle.casefold()
 
 
+# Append only (ADR-0032). A rebrand changes display_name, never the key.
+_PLATFORM_ALIASES = {
+    "x": "twitter",
+    "x.com": "twitter",
+    "twitter.com": "twitter",
+    "github.com": "github",
+}
+
+
+PLATFORM_DISPLAY_NAMES = {"twitter": "X", "github": "GitHub"}
+
+
+def normalize_platform(value: str) -> str:
+    """Map platform aliases to stable names, retaining unknown instance names."""
+    name = value.strip()
+    if not name.isascii() or not _PLATFORM.fullmatch(name.lower()):
+        raise InvalidIdentifierError(f"not a platform name: {value!r}")
+    return _PLATFORM_ALIASES.get(name.lower(), name.lower())
+
+
+def _company_number(value: str) -> str:
+    return value.zfill(8) if value.isdigit() else value.upper()
+
+
+def _rir_org(value: str) -> str:
+    rir, _, handle = value.partition(":")
+    return f"{rir.lower()}:{handle.upper()}"
+
+
+# Each scheme supplies the accepted value format and its canonical form (ADR-0035).
+_REGISTRY_SCHEMES: dict[str, tuple[str, Callable[[str], str]]] = {
+    "lei": (r"[a-zA-Z0-9]{18}[0-9]{2}", str.upper),
+    "gb-coh": (r"[0-9]{1,8}|[a-zA-Z0-9]{8}", _company_number),
+    "gb-coh-officer": (r"[a-zA-Z0-9_-]+", str),  # Opaque, case-sensitive ID.
+    "rir-org": (r"[A-Za-z]+:[A-Za-z0-9_.-]+", _rir_org),
+}
+REGISTRY_IDENTIFIER_PATTERN = rf"^({'|'.join(_REGISTRY_SCHEMES)}):.+$"
+
+
+def normalize_registry_identifier(identifier: str) -> str:
+    """Canonical scheme:value for a Person or Organization."""
+    scheme, _, value = identifier.strip().partition(":")
+    rule = _REGISTRY_SCHEMES.get(scheme)
+    if rule is None or not re.fullmatch(rule[0], value):
+        raise InvalidIdentifierError(f"invalid registry identifier: {identifier!r}")
+    return f"{scheme}:{rule[1](value)}"
+
+
 def normalize_account(value: str) -> str:
     """Normalize an Account: `<platform>:<account ID>`, e.g. `github:12345`.
 
@@ -289,19 +339,14 @@ def normalize_account(value: str) -> str:
     but no whitespace.
     """
     platform, colon, account_id = value.strip().partition(":")
-    # Check ASCII before lowercasing: some non-ASCII letters lowercase to ASCII
-    # (KELVIN SIGN to "k"), which would make two platforms share a key.
-    is_ascii = platform.isascii()
-    platform = platform.lower()
     if (
         not colon
-        or not is_ascii
-        or not _PLATFORM.fullmatch(platform)
+        or platform != platform.strip()
         or not account_id
         or any(char.isspace() or not char.isprintable() for char in account_id)
     ):
         raise InvalidIdentifierError(f"not a platform:account-ID pair: {value!r}")
-    return f"{platform}:{account_id}"
+    return f"{normalize_platform(platform)}:{account_id}"
 
 
 def _format_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
@@ -331,6 +376,7 @@ def _is_ip_address(text: str) -> bool:
 
 _NORMALIZERS: dict[EntityType, Callable[[str], str]] = {
     EntityType.USERNAME: normalize_username,
+    EntityType.PLATFORM: normalize_platform,
     EntityType.ACCOUNT: normalize_account,
     EntityType.EMAIL: normalize_email,
     EntityType.PHONE: normalize_phone,
@@ -350,7 +396,7 @@ def normalized_key(entity_type: EntityType, value: str) -> str | None:
 
     Hard-identifier types return their normalized value and raise
     `InvalidIdentifierError` for an invalid one. Soft types return `None`:
-    they have no key, so they are never merged automatically.
+    they have no key, though they can carry registry identifiers.
     """
     normalize = _NORMALIZERS.get(entity_type)
     return None if normalize is None else normalize(value)
