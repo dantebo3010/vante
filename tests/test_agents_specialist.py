@@ -29,6 +29,7 @@ from test_adapters_dns import RESOLVER, replay_fixtures
 from vante import llm
 from vante.adapters.base import AdapterRunError, RunContext
 from vante.adapters.dns import DnsAdapter
+from vante.adapters.http import SourceClient, SourceError
 from vante.adapters.registry import NativeAdapter, Registry, load_registry
 from vante.agents import observe_thinking
 from vante.agents.checkpoints import open_checkpointer
@@ -37,6 +38,7 @@ from vante.agents.specialist import run_specialist, thread_id
 from vante.config import Config, ModelRole, load_config
 from vante.project import CHECKPOINTS_NAME, init_project, new_investigation
 from vante.redaction import sync_redactor
+from vante.runner import run_adapter as runner_run_adapter
 from vante.schema import (
     AdapterInfo,
     ContractRecord,
@@ -1171,3 +1173,211 @@ async def test_replaying_a_specialist_call_keeps_the_decision_and_notice_count(
         assert retry.status.value == "rejected"
         async with store.write() as tx:
             assert await tx.take_claim_notices(lead.id) == []
+
+
+LOOKUP_API = "https://lookup.test/domains/"
+
+
+def limited_dns(*, batch: bool) -> Registry:
+    """A registry whose `dns` asks `LOOKUP_API` about each subject through a `SourceClient`.
+
+    A subject the API answers is found to have www.example.com under it; a give-up is
+    reported as the subject's outcome, as a native adapter on the shared helper does.
+    """
+
+    class LimitedDns:
+        manifest = replace(DnsAdapter.manifest, batch=batch)
+
+        async def run(self, context: RunContext[None]) -> AsyncIterator[ContractRecord]:
+            yield self.manifest.header()
+            source = SourceClient(context.http)
+            for subject in context.inputs:
+                try:
+                    (await source.send("GET", LOOKUP_API + subject.value)).raise_for_status()
+                except SourceError as error:
+                    yield error.outcome(subject.id)
+                else:
+                    yield WWW
+
+    adapter = NativeAdapter(adapter=LimitedDns(), settings=lambda _: None, endpoint=lambda _: None)
+    return Registry(adapters={**fixture_registry().adapters, "dns": adapter})
+
+
+def lookup_api(attempted: list[str]) -> httpx.MockTransport:
+    """Rate limits a.example.com, fails b.example.com and answers every other domain.
+
+    `attempted` records each domain asked about once, however often its request is retried.
+    """
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        domain = request.url.path.rpartition("/")[2]
+        if domain not in attempted:
+            attempted.append(domain)
+        code = {"a.example.com": 429, "b.example.com": 503}.get(domain, 200)
+        return httpx.Response(code, request=request)
+
+    return httpx.MockTransport(handle)
+
+
+async def add_domains(store: Store, *domains: str) -> list[VanteId]:
+    async with store.write() as tx:
+        ev = await tx.record_evidence(AnalystInput(investigation="acme", description="seeds"))
+        return [
+            (await tx.upsert_entity(Entity(type=EntityType.DOMAIN, value=d), evidence=ev)).id
+            for d in domains
+        ]
+
+
+def tool_results(fake: ScriptedChatModel) -> list[ToolMessage]:
+    return [m for m in fake.calls[-1].messages if isinstance(m, ToolMessage)]
+
+
+async def test_a_rate_limited_adapter_is_cut_off_for_the_rest_of_the_lead_and_the_model_told(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempted: list[str] = []
+    reg = limited_dns(batch=True)
+    containers = FakeContainerCli(stdout=FOUND_WWW)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, containers)
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        b, a = await add_domains(store, "b.example.com", "a.example.com")
+        lead = await create_running_lead(store, subjects=[E1, b, a])
+        everyone = [str(E1), str(b), str(a)]
+        fake = ScriptedChatModel(
+            script=[
+                ScriptedTurn(
+                    tool_calls=(
+                        ScriptedCall("run_adapter", {"name": "dns", "entity_ids": everyone}),
+                    )
+                ),
+                ScriptedTurn(
+                    tool_calls=(ScriptedCall("run_adapter", {"name": "dns", "entity_ids": ["e1"]}),)
+                ),
+                ScriptedTurn(
+                    tool_calls=(
+                        ScriptedCall("run_adapter", {"name": "subfinder", "entity_ids": ["e1"]}),
+                    )
+                ),
+                ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),)),
+            ]
+        )
+        install_model(monkeypatch, lambda *_: fake)
+        outcome = await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=containers,
+            transport=lookup_api(attempted),
+        )
+        [dns_run, subfinder_run] = (await store.get_lead(lead.id)).runs
+
+    assert outcome.succeeded
+    assert attempted == ["example.com", "b.example.com", "a.example.com"]
+    first, refused, other = tool_results(fake)
+    summary = json.loads(str(first.content))
+    assert summary["inputs"] == everyone
+    assert summary["evidence_ids"] == [str(dns_run)]
+    assert summary["rate_limited_subjects"] == [str(a)]
+    assert summary["failed_subjects"] == [str(b)]
+    assert "rest of this lead" in summary["rate_limited"]
+    assert refused.status == "error"
+    assert f"reported {a} rate limited in {dns_run}" in str(refused.content)
+    assert "rest of this lead" in str(refused.content)
+    assert other.status == "success"
+    assert json.loads(str(other.content))["evidence_ids"] == [str(subfinder_run)]
+
+
+async def test_a_rate_limit_stops_a_one_subject_adapter_before_the_next_subject(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempted: list[str] = []
+    reg = limited_dns(batch=False)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, FakeContainerCli())
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        [a] = await add_domains(store, "a.example.com")
+        lead = await create_running_lead(store, subjects=[a, E1])
+        fake = ScriptedChatModel(
+            script=[
+                ScriptedTurn(
+                    tool_calls=(
+                        ScriptedCall("run_adapter", {"name": "dns", "entity_ids": [str(a), "e1"]}),
+                    )
+                ),
+                ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),)),
+            ]
+        )
+        install_model(monkeypatch, lambda *_: fake)
+        await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=FakeContainerCli(),
+            transport=lookup_api(attempted),
+        )
+
+    assert attempted == ["a.example.com"]
+    [message] = tool_results(fake)
+    summary = json.loads(str(message.content))
+    assert summary["inputs"] == [str(a)]
+    assert summary["rate_limited_subjects"] == [str(a)]
+    assert summary["not_run"] == ["e1"]
+
+
+async def test_a_resumed_lead_remembers_which_adapters_were_rate_limited(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempted: list[str] = []
+    reg = limited_dns(batch=True)
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    [caps] = await specialist_capabilities(config, reg, FakeContainerCli())
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        [a] = await add_domains(store, "a.example.com")
+        lead = await create_running_lead(store, subjects=[a, E1])
+        # An earlier attempt at the lead ran dns and was then interrupted.
+        earlier = await runner_run_adapter(
+            project,
+            "dns",
+            [a],
+            "acme",
+            registry=reg,
+            lead=lead.id,
+            store=store,
+            config=config,
+            transport=lookup_api(attempted),
+        )
+        lead = await store.get_lead(lead.id)
+        fake = ScriptedChatModel(
+            script=[
+                ScriptedTurn(
+                    tool_calls=(ScriptedCall("run_adapter", {"name": "dns", "entity_ids": ["e1"]}),)
+                ),
+                ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),)),
+            ]
+        )
+        install_model(monkeypatch, lambda *_: fake)
+        await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=caps,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=FakeContainerCli(),
+            transport=lookup_api(attempted),
+        )
+
+    assert attempted == ["a.example.com"]
+    [refused] = tool_results(fake)
+    assert refused.status == "error"
+    assert f"reported {a} rate limited in {earlier.summary.evidence}" in str(refused.content)

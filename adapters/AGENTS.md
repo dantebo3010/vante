@@ -1,4 +1,12 @@
-# Adapter images
+# Adapters
+
+## Native adapters
+
+A native adapter lives in `src/vante/adapters/<name>.py`; `dns.py` is the reference. It sends every HTTP request through one `vante.adapters.http.SourceClient` per run, built on the run context's client, so it backs off on 429 and 5xx, honours `Retry-After` and gives up after a bounded number of retries (M5, "Rate limits"). Catch `SourceError` per subject and yield `error.outcome(subject.id)`: a persistent 429 reports the subject `rate_limited`, any other give-up `failed`, and the run goes on with the other subjects. After a rate limit the client sends nothing more in that run, so the remaining subjects come back `rate_limited` at once.
+
+Pass a `RetryPolicy` only when the source needs one, such as crt.sh retrying 404 and timeouts. A request timeout shorter than the manifest's goes in `send(..., timeout=...)`, and the manifest's timeout must cover what the run's requests and their waits can add up to; the `vante.adapters.http` docstring gives the bound. Tests never sleep: the autouse `backoff_waits` fixture records the waits instead. Replay recorded responses through `httpx.MockTransport`, rate limits and partial failures included.
+
+## Adapter images
 
 Each container adapter lives in `adapters/<name>/`, where `<name>` matches `[a-z0-9][a-z0-9-]*`. How vante runs the image (flags, mounts, stdin and stdout) is ADR-0020; `subfinder/` is the reference adapter.
 

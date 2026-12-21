@@ -361,6 +361,48 @@ async def test_a_transport_failure_fails_the_whole_run(
         await run_dns(tmp_path, "a.test", handler=handler)
 
 
+async def test_a_rate_limited_query_is_retried_after_the_wait_the_resolver_asks_for(
+    tmp_path: Path, backoff_waits: list[float]
+) -> None:
+    limited: set[bytes] = set()
+
+    def limit_once(request: httpx.Request) -> httpx.Response:
+        if request.content not in limited:
+            limited.add(request.content)
+            return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+        return replay_fixtures(request)
+
+    expected = await run_dns(tmp_path / "one", "example.com")
+    retried = await run_dns(tmp_path / "two", "example.com", handler=limit_once)
+
+    assert retried == expected
+    assert backoff_waits == [2.0] * len(limited)
+
+
+async def test_a_resolver_that_stays_rate_limited_reports_the_domains_rate_limited(
+    tmp_path: Path,
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def always_limited(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(429, request=request)
+
+    records = await run_dns(tmp_path, "example.com", "www.example.com", handler=always_limited)
+
+    assert [r for r in records if r["kind"] == "outcome"] == [
+        {"kind": "outcome", "subject": "e1", "status": "rate_limited"},
+        {"kind": "outcome", "subject": "e2", "status": "rate_limited"},
+    ]
+    assert not entities(records)
+    assert not relations(records)
+    queries = json.loads((tmp_path / "dns.json").read_text())["queries"]
+    assert len(queries) == 10
+    assert all(query["rate_limited"] for query in queries)
+    # Once a query gives up, the others stop asking: at most the queries in flight retry.
+    assert len(sent) <= MAX_CONCURRENT_QUERIES * 4
+
+
 async def test_queries_run_concurrently_up_to_the_cap(tmp_path: Path) -> None:
     in_flight = peak = 0
 

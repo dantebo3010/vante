@@ -32,6 +32,7 @@ from vante.adapters.base import (
     Scope,
     redact_url,
 )
+from vante.adapters.http import RateLimitedError, SourceClient, SourceError
 from vante.config import DnsSettings
 from vante.schema import (
     ArtifactRecord,
@@ -43,6 +44,7 @@ from vante.schema import (
     RefEndpoint,
     RelationRecord,
     RelationType,
+    SubjectOutcomeRecord,
     VanteId,
     normalize_domain,
     normalize_ip,
@@ -70,9 +72,11 @@ class DnsAdapter:
     Each input domain is asked for every type through the run's HTTP client as an RFC 8484
     POST to the configured resolver. Every response, failed lookups included, goes into one
     JSON artifact. A NOERROR answer becomes records; NXDOMAIN, SERVFAIL and empty answers
-    become none. A relation's TTL is the one in the first answer that states it. Any query
-    that can't be completed, such as an HTTP error or a timeout, fails the whole run with
-    `AdapterRunError`.
+    become none. A relation's TTL is the one in the first answer that states it. Queries go
+    through a `SourceClient`, so a rate limit or server error is retried. A domain with a
+    query the resolver kept rate limiting is reported `rate_limited`, keeping the answers that
+    did arrive. Any other query that can't be completed, such as an HTTP error or a timeout,
+    fails the whole run with `AdapterRunError`.
     """
 
     manifest = AdapterManifest(
@@ -92,11 +96,26 @@ class DnsAdapter:
         yield self.manifest.header()
         resolver = str(context.settings.resolver)
         batch = _Batch(input_ids)
-        queries = [_make_query(name, rdtype) for name in input_ids for rdtype in _QUERY_TYPES]
-        responses = await _ask_all(context.http, resolver, queries)
-        captured: list[dict[str, str]] = []
-        for query, response in zip(queries, responses, strict=True):
+        queries = [
+            (subject, _make_query(name, rdtype))
+            for name, subject in input_ids.items()
+            for rdtype in _QUERY_TYPES
+        ]
+        responses = await _ask_all(SourceClient(context.http), resolver, [q for _, q in queries])
+        captured: list[dict[str, object]] = []
+        limited: dict[VanteId, None] = {}
+        for (subject, query), response in zip(queries, responses, strict=True):
             question = query.question[0]
+            if response is None:
+                limited[subject] = None
+                captured.append(
+                    {
+                        "name": _text(question.name),
+                        "type": dns.rdatatype.to_text(question.rdtype),
+                        "rate_limited": True,
+                    }
+                )
+                continue
             rcode = response.rcode()
             captured.append(
                 {
@@ -110,6 +129,8 @@ class DnsAdapter:
                 batch.add_answer(query, response)
         for record in batch.records():
             yield record
+        for subject in limited:
+            yield SubjectOutcomeRecord(subject=subject, status="rate_limited")
         capture: dict[str, object] = {"resolver": redact_url(resolver), "queries": captured}
         yield _write_artifact(context.artifact_dir, capture)
 
@@ -131,17 +152,18 @@ def _make_query(name: str, rdtype: dns.rdatatype.RdataType) -> dns.message.Messa
 
 
 async def _ask_all(
-    http: httpx.AsyncClient, resolver: str, queries: list[dns.message.Message]
-) -> list[dns.message.Message]:
+    source: SourceClient, resolver: str, queries: list[dns.message.Message]
+) -> list[dns.message.Message | None]:
     """Send every query, at most `MAX_CONCURRENT_QUERIES` at a time, and return the answers.
 
-    The first query that fails cancels the rest and fails the run.
+    A query the resolver kept rate limiting has no answer, `None`. The first query that
+    fails otherwise cancels the rest and fails the run.
     """
     limit = asyncio.Semaphore(MAX_CONCURRENT_QUERIES)
 
-    async def ask(query: dns.message.Message) -> dns.message.Message:
+    async def ask(query: dns.message.Message) -> dns.message.Message | None:
         async with limit:
-            return await _ask(http, resolver, query)
+            return await _ask(source, resolver, query)
 
     try:
         async with asyncio.TaskGroup() as group:
@@ -153,9 +175,9 @@ async def _ask_all(
 
 
 async def _ask(
-    http: httpx.AsyncClient, resolver: str, query: dns.message.Message
-) -> dns.message.Message:
-    """Send one RFC 8484 POST query and return the resolver's answer.
+    source: SourceClient, resolver: str, query: dns.message.Message
+) -> dns.message.Message | None:
+    """Send one RFC 8484 POST query and return the resolver's answer, `None` if rate limited.
 
     Errors name the resolver without its credentials, and they don't chain the
     httpx error, whose text and traceback would show the full URL.
@@ -163,11 +185,17 @@ async def _ask(
     question = query.question[0].to_text()
     shown = redact_url(resolver)
     try:
-        reply = await http.post(
+        reply = await source.send(
+            "POST",
             resolver,
             content=query.to_wire(),
             headers={"content-type": _DNS_MESSAGE, "accept": _DNS_MESSAGE},
         )
+    except RateLimitedError:
+        return None
+    except SourceError as error:
+        raise AdapterRunError(f"DoH query {question!r} failed: {error}") from None
+    try:
         reply.raise_for_status()
     except httpx.HTTPError as error:
         reason = str(error).replace(resolver, shown)
