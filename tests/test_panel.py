@@ -1,7 +1,10 @@
 """Headless session tests (ADR-0036)."""
 
 import asyncio
+import time
 from collections.abc import Callable
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 from prompt_toolkit.history import InMemoryHistory
@@ -13,7 +16,7 @@ from textual.screen import Screen
 from textual.widget import Widget
 from textual.widgets import Static
 
-from vante.panel import SessionApp, format_tokens
+from vante.panel import SessionApp, format_tokens, run_app
 from vante.progress import JobProgress
 from vante.schema import VanteId
 from vante.session import CompletionSnapshot, VanteCompleter
@@ -369,6 +372,59 @@ async def test_answers(keys: list[str], default: bool, answer: bool) -> None:
         await pilot.pause()
         await pilot.press(*keys)
         assert await asking is answer
+
+
+async def test_a_question_is_answered_outside_textuals_test_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `run_test` sets the app's own task, which `run_async` never does (Textual 8.2.8).
+    app = panel()
+    monkeypatch.setattr(app, "run_async", partial(app.run_async, headless=True, size=(80, 24)))
+    answers: list[bool] = []
+
+    async def start() -> None:
+        asking = asyncio.create_task(app.ask("Go on? ", default=False))
+        app.post_message(events.Key("y", "y"))
+        app.post_message(events.Key("enter", "\r"))
+        answers.append(await asking)
+
+    async with asyncio.timeout(5):
+        await run_app(app, start)
+    assert answers == [True]
+
+
+async def test_an_answer_counts_only_once_the_question_is_painted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = panel()
+    monkeypatch.setattr(app, "run_async", partial(app.run_async, headless=True, size=(80, 24)))
+    log: list[str] = []
+
+    def accept_from_now() -> float:
+        log.append("accepts answers")
+        return time.monotonic()
+
+    async def start() -> None:
+        display = app._display
+
+        def record(screen: Screen[object], renderable: RenderableType | None) -> None:
+            if renderable is not None and "Pull?" in str(app.query_one("#editor", Static).content):
+                log.append("painted")
+            display(screen, renderable)
+
+        monkeypatch.setattr(app, "_display", record)
+        monkeypatch.setattr("vante.panel.time", SimpleNamespace(monotonic=accept_from_now))
+        # Work already waiting on the screen must not make it report a refresh early.
+        app.screen.call_later(lambda: None)
+        asking = asyncio.create_task(app.ask("Pull? [Y/n] ", default=True))
+        while "accepts answers" not in log:
+            await asyncio.sleep(0)
+        app.post_message(events.Key("enter", "\r"))
+        assert await asking
+
+    async with asyncio.timeout(5):
+        await run_app(app, start)
+    assert log[0] == "painted"
 
 
 async def test_turn_progress_precedes_the_streamed_reply() -> None:
