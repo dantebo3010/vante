@@ -5,7 +5,6 @@ import os
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, override
 
@@ -209,21 +208,18 @@ async def test_dispatcher_reports_each_step_of_a_job_to_subscribers(
             transport=dns_transport(),
         )
         snapshots: list[tuple[Job, ...]] = []
-        rows: list[tuple[str, ...]] = []
-
-        def record() -> None:
-            snapshots.append(dispatcher.progress.jobs())
-            rows.append(dispatcher.progress.rows(datetime.now(UTC)))
-
-        unsubscribe = dispatcher.progress.subscribe(record)
-        await dispatcher.run_lead(lead.id)
+        unsubscribe = dispatcher.progress.subscribe(
+            lambda: snapshots.append(dispatcher.progress.jobs())
+        )
+        finished = await dispatcher.run_lead(lead.id)
         unsubscribe()
+        (recent,) = dispatcher.progress.tracked()
 
-    assert rows[0] == ("l1 · queued",)
-    running_rows = [row[0] for row in rows if row and row[0] != "l1 · queued"]
-    assert all(row.startswith("l1 infra-mapper · example.com · ") for row in running_rows)
-    assert any(row.endswith(" · subfinder") for row in running_rows)
+    assert snapshots[0][0].started_at is None
     assert snapshots[-1] == ()
+    assert (recent.finished_at, recent.error) == (finished.lead.finished_at, None)
+    assert recent.proposals == len(finished.proposals) == 1
+    assert recent.steps == snapshots[-2][0].steps
     job = snapshots[-2][0]
     assert job.specialist == "infra-mapper"
     assert job.subjects == ("example.com",)
@@ -242,6 +238,86 @@ async def test_dispatcher_reports_each_step_of_a_job_to_subscribers(
         (("example.com",), 0, "direct"),
         (("example.com",), 2, "direct"),
     ]
+
+
+async def test_dispatcher_describes_a_job_waiting_for_a_free_slot(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "vante.toml").write_text("[concurrency]\nspecialists = 1\n", encoding="utf-8")
+    release = asyncio.Event()
+
+    class BlockingModel(ScriptedChatModel):
+        @override
+        async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
+            await release.wait()
+            return await super()._agenerate(*args, **kwargs)
+
+    install_model(
+        monkeypatch,
+        lambda *_: BlockingModel(
+            script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),))]
+        ),
+    )
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        first = await create_approved_lead(store)
+        second = await create_approved_lead(store, rationale="look again")
+        dispatcher = LeadDispatcher(
+            project=project,
+            store=store,
+            checkpointer=checkpointer,
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+        )
+        dispatcher.start(first.id)
+        dispatcher.start(second.id)
+        async with asyncio.timeout(5):
+            while not (job := dispatcher.progress.job(second.id)) or not job.specialist:
+                await asyncio.sleep(0.01)
+            assert job.started_at is None
+            assert job.subjects == ("example.com",)
+            assert job.rationale == "look again"
+            release.set()
+            await dispatcher.drain()
+
+
+async def test_dispatcher_starts_jobs_in_order_however_long_describing_them_takes(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "vante.toml").write_text("[concurrency]\nspecialists = 1\n", encoding="utf-8")
+    install_model(
+        monkeypatch,
+        lambda *_: ScriptedChatModel(
+            script=[ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Done."}),))]
+        ),
+    )
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        async with store.write() as tx:
+            evidence = await tx.record_evidence(AnalystInput("acme", "hosts"))
+            hosts = [
+                await tx.upsert_entity(
+                    Entity(type=EntityType.DOMAIN, value=f"h{n}.example.com"), evidence=evidence
+                )
+                for n in range(30)
+            ]
+        first = await create_approved_lead(store, subjects=[host.id for host in hosts])
+        second = await create_approved_lead(store)
+        dispatcher = LeadDispatcher(
+            project=project,
+            store=store,
+            checkpointer=checkpointer,
+            registry=fixture_registry(),
+            containers=FakeContainerCli(stdout=FOUND_WWW),
+            transport=dns_transport(),
+        )
+        dispatcher.start(first.id)
+        dispatcher.start(second.id)
+        finished = await asyncio.wait_for(dispatcher.drain(), 5)
+
+    started = [result.lead.started_at for result in finished]
+    assert started[0] is not None
+    assert started[1] is not None
+    assert started[0] < started[1]
 
 
 async def test_dispatcher_refuses_non_approved_lead(project: Path) -> None:

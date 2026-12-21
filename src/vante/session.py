@@ -96,7 +96,7 @@ from vante.container_runner import ContainerCli, DockerCli
 from vante.export import format_timestamp
 from vante.lead_scope import lead_scope
 from vante.panel import SessionApp, SessionDriver, run_app
-from vante.progress import job_detail
+from vante.progress import Job, job_detail
 from vante.project import (
     INVESTIGATIONS_DIR,
     ProjectError,
@@ -562,6 +562,8 @@ class Session:
         self.policy: AutoApprovePolicy = config.auto_approve
         self.transcript = transcript
         self._terminal = asyncio.Lock()
+        self._questions = 0
+        self._reporting_jobs: tuple[Job, ...] = ()
         self._panel = panel
         self._completer = completer
         self._on_chat = on_chat
@@ -871,11 +873,13 @@ class Session:
             self._notice(f"{prefix}✻ Thought for {seconds}s")
 
     def _reporting(self, ids: tuple[VanteId, ...]) -> None:
+        self._reporting_jobs = self.dispatcher.progress.finished(ids)
         self._begin("Reporting on " + ", ".join(map(str, ids)))
 
     def _show_report(self, report: ReportTurnResult) -> None:
         self.transcript.reply_block(reply_markdown(_redact(report.summary)), first=True)
         self._show_proposals(report.proposed_leads)
+        self.dispatcher.progress.reported(self._reporting_jobs)
         self._completed()
         if self._chat is not None:
             self._begin("Thinking", interruptible=True)
@@ -1962,7 +1966,7 @@ class Session:
 
     async def _cmd_find(self, args: list[str]) -> bool:
         """Search the transcript until Esc; a question from a background job ends the search."""
-        async with self._terminal:
+        async with self._input():
             await self._panel.find(args[0] if args else "")
         return True
 
@@ -1998,11 +2002,38 @@ class Session:
             f"Approve {use.alias} for this project? [y/N] ", default=False, drop_typeahead=True
         )
 
+    @asynccontextmanager
+    async def _question(self) -> AsyncGenerator[None]:
+        """Hold the bottom panel for a question, pausing the input if it is being read."""
+        self._questions += 1
+        try:
+            # Once is enough: a second pause would answer the first question.
+            if self._questions == 1:
+                self._panel.pause()
+            async with self._terminal:
+                yield
+        finally:
+            self._questions -= 1
+
+    @asynccontextmanager
+    async def _input(self) -> AsyncGenerator[None]:
+        """Hold the bottom panel for the input once no question waits for it.
+
+        A question that arrives while another one shows has no input to pause, so the input
+        would otherwise keep it waiting until the analyst's next line.
+        """
+        while True:
+            async with self._terminal:
+                if not self._questions:
+                    yield
+                    return
+            # A cancelled question may still have to leave.
+            await asyncio.sleep(0)
+
     async def _ask(self, question: str, *, default: bool, drop_typeahead: bool = False) -> bool:
         """Ask a yes/no question once any streamed reply has finished; Ctrl-D answers no."""
         await self._stream_done.wait()
-        self._panel.pause()
-        async with self._terminal:
+        async with self._question():
             try:
                 return await self._panel.ask(
                     question, default=default, drop_typeahead=drop_typeahead
@@ -2021,9 +2052,8 @@ class Session:
             f"{noun} still running ({ids}). Cancel and return leads to approved?",
             style="yellow",
         )
-        self._panel.pause()
         try:
-            async with self._terminal:
+            async with self._question():
                 if await self._panel.ask("Cancel running jobs and quit? [y/N] ", default=False):
                     return True
         except EOFError:
@@ -2089,7 +2119,7 @@ class Session:
                 except Exception as error:
                     self._notice_now(f"error: {error}", style="red")
                 try:
-                    async with self._terminal:
+                    async with self._input():
                         line = await self._panel.read()
                 except EOFError:
                     if await self._confirm_quit():

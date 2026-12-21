@@ -617,7 +617,7 @@ async def test_jobs_and_cancel_kill_container_return_lead_to_approved_and_audit(
     )
     pipe.send_text("/approve l1\n")
     await asyncio.wait_for(container_started.wait(), timeout=5.0)
-    await asyncio.wait_for(output.showing("s · subfinder"), timeout=5.0)
+    await asyncio.wait_for(output.showing("l1 infra-mapper"), timeout=5.0)
     pipe.send_text("/jobs\n/jobs l1\n/cancel l1\n/jobs\n/quit\n")
     await asyncio.wait_for(session_task, timeout=5.0)
 
@@ -1549,7 +1549,7 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
         @override
         async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
             await streaming.wait()
-            await output.showing("example.com · ✻ Thinking…")
+            await output.showing("1 running")
             return await super()._agenerate(*args, **kwargs)
 
     class ChatModel(ScriptedChatModel):
@@ -1595,10 +1595,13 @@ async def test_reports_wait_for_foreground_chat_and_print_once(
             await finished.wait()
             await output.showing("0 running · 0 queued")
             assert "Thinking…" in output.screen()
-            assert "⎿ l1" not in output.screen()
+            # The lead agent is still busy with the chat, so it hasn't reported on l1.
+            assert "✓ l1 infra-mapper" in output.screen()
             assert "Lead l1" not in buf.getvalue()
             release.set()
             while buf.getvalue().count("Worked for") < 4:
+                await asyncio.sleep(0.01)
+            while "l1 infra-mapper" in output.screen():
                 await asyncio.sleep(0.01)
     finally:
         pipe.send_text("/quit\n")
@@ -1852,6 +1855,47 @@ async def test_auto_approved_lead_asks_before_pulling_and_runs_without_recording
         f"+{answer}"
         not in (project / INVESTIGATIONS_DIR / "acme" / ".history").read_text().splitlines()
     )
+
+
+async def test_questions_that_arrive_together_each_wait_for_their_own_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_model(monkeypatch, lambda *_: ScriptedChatModel(script=[]))
+    project = await setup_project(tmp_path)
+    pipe = Script()
+    output = PanelOutput()
+    answers: list[bool] = []
+
+    async def start(session: Any, text: str) -> None:
+        answers.extend(
+            await asyncio.gather(
+                session._ask("First? [y/N] ", default=False),
+                session._ask("Second? [y/N] ", default=False),
+            )
+        )
+
+    task = asyncio.create_task(
+        run_session(
+            project,
+            "acme",
+            registry=fixture_registry(),
+            containers=FakeContainerCli(),
+            driver=pipe.drive(output, capture_console()[0]),
+            on_chat=start,
+        )
+    )
+    pipe.send_text("start\n")
+    async with asyncio.timeout(5):
+        for question in ("First?", "Second?"):
+            await output.drawn(question)
+            await output.showing(question)
+            pipe.send_text("y\n")
+        while not answers:
+            await asyncio.sleep(0.01)
+        pipe.send_text("/quit\n")
+        await task
+
+    assert answers == [True, True]
 
 
 @pytest.mark.parametrize("during_render", [False, True])
@@ -2113,7 +2157,7 @@ async def test_footer_counts_a_finished_job_as_neither_running_nor_queued(
     )
     pipe.send_text("/approve l1\n")
     await asyncio.wait_for(output.showing("1 running · 0 queued"), timeout=5.0)
-    assert "⎿ l1 infra-mapper · example.com" in output.screen()
+    assert "l1 infra-mapper" in output.screen()
     gate.set()
     await asyncio.wait_for(finished.wait(), timeout=5.0)
     await asyncio.wait_for(output.showing("0 running · 0 queued · 0 proposed leads"), 5)
@@ -2121,7 +2165,7 @@ async def test_footer_counts_a_finished_job_as_neither_running_nor_queued(
     pipe.send_text("/quit\n")
     await asyncio.wait_for(session_task, timeout=5.0)
 
-    assert "⎿ l1" not in screen
+    assert "✓ l1 infra-mapper" in screen
 
 
 async def test_jobs_detail_of_an_undispatched_lead_help_and_invalid_ids(tmp_path: Path) -> None:
