@@ -163,6 +163,7 @@ SAVED_TRANSCRIPT_NAME = "transcript.txt"
 
 type ChatHandler = Callable[["Session", str], Awaitable[None]]
 type LeadFinishedHandler = Callable[["Session", FinishedLead], Awaitable[None]]
+type SessionOpenedHandler = Callable[["Session"], None]
 type CommandHandler = Callable[[list[str]], Awaitable[bool]]
 
 _LEAD_STATE_ORDER = (
@@ -554,6 +555,8 @@ class Session:
         self._queue: deque[str] = deque()
         self._ready = asyncio.Event()
         self._reports_ready = False
+        self._delivering_reports = False
+        self._dispatched = False
         self._chat: asyncio.Task[None] | None = None
         self._started = 0.0
         self._activity = ""
@@ -892,6 +895,19 @@ class Session:
             if self._running:
                 await self.dispatcher.dispatch_approved(self.investigation)
 
+    @property
+    def idle(self) -> bool:
+        """Initial dispatch finished and no leads, turns or report delivery are active."""
+        return (
+            self._running
+            and self._dispatched
+            and not self.dispatcher.active_leads()
+            and not self._activity
+            and not self._queue
+            and not self._reports_ready
+            and not self._delivering_reports
+        )
+
     async def _deliver_reports(self) -> None:
         async with self._guard_turn():
             if not await has_pending_reports(self.store, self.investigation):
@@ -958,7 +974,11 @@ class Session:
                 try:
                     if self._reports_ready:
                         self._reports_ready = False
-                        await self._deliver_reports()
+                        self._delivering_reports = True
+                        try:
+                            await self._deliver_reports()
+                        finally:
+                            self._delivering_reports = False
                     else:
                         await self._run_chat(self._queue.popleft())
                         await self._refresh_panel()
@@ -2050,6 +2070,7 @@ class Session:
         turns = asyncio.create_task(self._turn_loop())
         try:
             await self.dispatcher.dispatch_approved(self.investigation)
+            self._dispatched = True
             while True:
                 try:
                     await self._refresh_panel()
@@ -2138,6 +2159,8 @@ async def run_session(
     driver: SessionDriver | None = None,
     on_chat: ChatHandler | None = None,
     on_lead_finished: LeadFinishedHandler | None = None,
+    on_open: SessionOpenedHandler | None = None,
+    unattended: bool = False,
 ) -> None:
     """Open an interactive session for `investigation` inside `project`.
 
@@ -2146,6 +2169,10 @@ async def run_session(
     the bottom panel until exit. On exit, active jobs are cancelled (containers
     killed, leads returned to `approved`), the session summary prints on the normal
     screen, the databases close, the WAL is checkpointed, and the lock is released.
+
+    `on_open` gets the session once it is built, before it starts. A `driver` that acts as
+    the analyst without a terminal, such as the north-star eval's, reads its state there.
+    Unattended sessions cannot grant new provider approvals.
     """
     project = project.resolve()
 
@@ -2210,7 +2237,11 @@ async def run_session(
                 return await session_ref[0].confirm_provider(use)
 
             # One gate for the session: chat, report turns and every lead's specialist.
-            gate = ProviderGate(project, trusted=trusted_providers(config), ask=confirm_provider)
+            gate = ProviderGate(
+                project,
+                trusted=trusted_providers(config),
+                ask=None if unattended else confirm_provider,
+            )
             lead_use = provider_use(config, ModelRole.LEAD, purpose=LEAD_AGENT, source=source)
 
             dispatcher = LeadDispatcher(
@@ -2270,6 +2301,8 @@ async def run_session(
                 on_lead_finished=on_lead_finished,
             )
             session_ref.append(session)
+            if on_open is not None:
+                on_open(session)
 
             started = False
 
