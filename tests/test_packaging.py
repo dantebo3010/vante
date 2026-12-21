@@ -70,10 +70,37 @@ def test_the_installed_wheel_lists_its_container_adapters(wheel: Path, tmp_path:
     ).stdout
 
     assert listed == (
-        "[('dns', 'native', True), ('holehe', 'container', False), "
-        "('subfinder', 'container', True)]\n"
+        "[('dns', 'native', True), ('email-domain', 'native', True), "
+        "('holehe', 'container', False), ('subfinder', 'container', True)]\n"
         "2.6.7\n"
     )
+
+
+def test_the_installed_wheel_loads_the_shared_mail_domains(wheel: Path, tmp_path: Path) -> None:
+    with zipfile.ZipFile(wheel) as archive:
+        shipped = sorted(
+            n for n in archive.namelist() if n.startswith("vante/adapters/shared_mail_domains/")
+        )
+        archive.extractall(tmp_path / "site")  # noqa: S202 - the wheel we just built
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]);"
+        "from vante.adapters.email_domain import load_shared_mail_domains;"
+        "print(load_shared_mail_domains().find('gmail.com').name)"
+    )
+
+    found = subprocess.run(  # noqa: S603 - our own interpreter on our own script
+        [sys.executable, "-I", "-c", script, str(tmp_path / "site")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert shipped == [
+        "vante/adapters/shared_mail_domains/NOTICE",
+        "vante/adapters/shared_mail_domains/disposable-email-domains.txt",
+        "vante/adapters/shared_mail_domains/public-email-providers-domains.txt",
+    ]
+    assert found == "public-email-providers-domains\n"
 
 
 def test_the_wheel_ships_the_builtin_specialist_files(wheel: Path) -> None:

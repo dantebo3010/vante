@@ -261,7 +261,7 @@ def test_pulling_an_unknown_name_is_an_error_and_pulls_nothing(
     assert containers.pulls == []
     assert result.stderr == (
         "error: no adapter or image named 'whois'; "
-        "known: dns, egress-forwarder, holehe, subfinder\n"
+        "known: dns, egress-forwarder, email-domain, holehe, subfinder\n"
     )
 
 
@@ -452,10 +452,22 @@ def test_info_on_a_native_adapter_shows_its_manifest(monkeypatch: pytest.MonkeyP
     )
 
 
+def test_info_on_an_adapter_without_network_shows_no_egress_whatever_is_pinned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VANTE_EGRESS__ADAPTERS__EMAIL-DOMAIN", "direct")
+
+    result = runner.invoke(app, ["tools", "info", "email-domain"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.endswith("  egress         none: it sends no network traffic\n")
+
+
 def test_info_on_an_unknown_name_is_an_error_naming_the_known_adapters() -> None:
     result = runner.invoke(app, ["tools", "info", "whois"])
 
     assert result.exit_code == 1
     assert (
-        result.stderr == "error: no adapter named 'whois'; known adapters: dns, holehe, subfinder\n"
+        result.stderr
+        == "error: no adapter named 'whois'; known adapters: dns, email-domain, holehe, subfinder\n"
     )

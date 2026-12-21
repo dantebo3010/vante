@@ -16,6 +16,10 @@ A profile URL that points at `127.0.0.1` or `localhost` is rewritten to `host.do
 - **Credentials in the tool's stderr.** Under a proxy profile, the tool's stderr has the proxy's credentials removed before it becomes an artifact or part of an error, since a tool may log `ADAPTER_PROXY`. A direct run's stderr is kept byte for byte.
 - **Not yet for containers:** an `https://` profile is refused for a container adapter before anything starts, because a tool that checks the proxy's certificate would see the forwarder's address. Native adapters use it as before. Proxied container runs on Podman aren't supported yet: Podman's default network isn't called `bridge` and the gateway options are Docker's, so such a run fails closed at setup.
 
+## Amendment (2026-12-20): adapters without network
+
+A native adapter that works entirely from its inputs declares `network = false` in its manifest. For example, `email-domain` reads the domain from an email address. These runs ignore proxy variables, profile selections and pins. Their HTTP client refuses every request. Evidence records `none` and `vante tools info` and `vante doctor` report that the adapter runs without network access. Existing proxy profiles named `none` retain their meaning and record the scheme in evidence as usual.
+
 ## Considered Options
 
 - Trusting each tool to honour proxy variables: a tool that ignores them leaks silently.

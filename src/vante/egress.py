@@ -10,6 +10,9 @@ can't be used: a proxy profile fails closed and never falls back to direct. Nati
 runs then send their HTTP traffic through `egress_transport`, which has the proxy resolve
 names. Errors and evidence never show the proxy's credentials, and evidence never shows its
 host or port either (`Egress.label`).
+
+A native adapter whose manifest says it sends no network traffic takes `NO_EGRESS`, recorded as
+``none``, whatever the config selects: no profile, pin or proxy variable concerns it.
 """
 
 import ipaddress
@@ -19,7 +22,7 @@ import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import cast
+from typing import cast, override
 from urllib.parse import unquote
 
 import httpcore
@@ -93,9 +96,11 @@ class Egress:
     """The egress profile one adapter run takes."""
 
     profile: str
-    """The profile's name: ``direct`` or a proxy profile from the global config."""
+    """The profile name, or the evidence label ``none`` for an offline run."""
     proxy: AnyUrl | None = field(default=None, repr=False)
-    """The proxy, credentials included; `None` for ``direct``. Kept out of the repr."""
+    """The proxy, credentials included. Kept out of the repr."""
+    network: bool = True
+    """Whether the run may send traffic. A proxy profile can itself be named ``none``."""
 
     @property
     def label(self) -> str:
@@ -116,6 +121,14 @@ class Egress:
         return text
 
 
+NO_EGRESS = Egress(profile="none", network=False)
+"""The egress of an adapter whose manifest says it sends no network traffic.
+
+Evidence records it as ``none``. No egress profile, pin or proxy variable concerns it, and its
+transport refuses every request.
+"""
+
+
 _URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.IGNORECASE)
 """Any URL in a text. Its userinfo and query string may carry credentials."""
 
@@ -132,8 +145,13 @@ def _profile_egress(config: Config, profile: str) -> Egress:
     return Egress(profile=profile, proxy=config.egress.profiles[profile].url)
 
 
-def resolve_egress(config: Config, adapter: str) -> Egress:
-    """The egress a run of `adapter` takes under `config`: its pin, else the selected profile."""
+def resolve_egress(config: Config, adapter: str, *, network: bool = True) -> Egress:
+    """The egress a run of `adapter` takes under `config`: its pin, else the selected profile.
+
+    An adapter without `network` (its manifest's) takes `NO_EGRESS` whatever is selected.
+    """
+    if not network:
+        return NO_EGRESS
     profile = config.egress.adapters.get(adapter, config.egress.profile)
     return _profile_egress(config, profile)
 
@@ -163,7 +181,7 @@ def refuse_environment_proxy(egress: Egress, env: Mapping[str, str] | None = Non
     the wrong egress. Going direct behind an analyst who relies on that proxy would expose
     their address, so a direct run refuses instead. A proxy profile ignores the variables.
     """
-    if egress.proxy is not None:
+    if egress.proxy is not None or not egress.network:
         return
     env = os.environ if env is None else env
     for name in (*PROXY_VARIABLES, *(v.lower() for v in PROXY_VARIABLES)):
@@ -268,16 +286,31 @@ def _shown(url: AnyUrl) -> str:
     return redact_url(str(url)).removesuffix("/")
 
 
+class _NoNetworkTransport(httpx.AsyncBaseTransport):
+    """The transport of `NO_EGRESS`: every request fails before anything is sent."""
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "the egress none sends no traffic, so this run can't request "
+            f"{redact_url(str(request.url))}",
+            request=request,
+        )
+
+
 def egress_transport(
     egress: Egress, network: httpcore.AsyncNetworkBackend | None = None
-) -> httpx.AsyncHTTPTransport:
+) -> httpx.AsyncBaseTransport:
     """An HTTP/2-capable transport whose connections take `egress` over `network`.
 
-    `network` is the real network when `None`; tests pass a fake one.
+    `network` is the real network when `None`; tests pass a fake one. `NO_EGRESS` gets a
+    transport that refuses every request.
     It never reads proxy settings from the environment. A ``socks5h`` proxy is handed the
     names to resolve, so no name is looked up locally; an ``http`` or ``https`` proxy is
     asked to tunnel with ``CONNECT host:port``, which leaves the lookup to the proxy too.
     """
+    if not egress.network:
+        return _NoNetworkTransport()
     ssl_context = httpx.create_ssl_context(trust_env=False)
     transport = httpx.AsyncHTTPTransport(
         verify=ssl_context,
