@@ -1405,6 +1405,61 @@ async def test_a_resumed_lead_remembers_which_adapters_were_rate_limited(
     assert f"reported {a} rate limited in {earlier.summary.evidence}" in str(refused.content)
 
 
+async def test_username_hunter_runs_both_adapters_on_the_subject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VANTE_SEARCH__URL", "https://search.example")
+    project = await init_project(tmp_path / "case")
+    await new_investigation(project, "acme", ["username:blue"])
+    fake = ScriptedChatModel(
+        script=[
+            ScriptedTurn(
+                tool_calls=(ScriptedCall("run_adapter", {"name": name, "entity_ids": ["e1"]}),)
+            )
+            for name in ("maigret", "web-search")
+        ]
+        + [ScriptedTurn(tool_calls=(ScriptedCall("finish", {"report": "Checked e1."}),))]
+    )
+    install_model(monkeypatch, lambda *_: fake)
+    reg = fixture_registry()
+    containers = FakeContainerCli(
+        stdout=jsonl(
+            HeaderRecord(
+                contract_version="1.2", adapter=AdapterInfo(name="maigret", version="0.6.7")
+            )
+        )
+    )
+    config = load_config(project_dir=project, investigation_dir=project / "investigations" / "acme")
+    caps = await specialist_capabilities(config, reg, containers)
+    hunter = next(c for c in caps if c.specialist.name == "username-hunter")
+
+    def search(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["q"] == '"blue"'
+        return httpx.Response(200, json={"results": []})
+
+    async with await Store.open(project) as store, open_checkpointer(project) as checkpointer:
+        lead = await create_running_lead(store, specialist="username-hunter")
+        outcome = await run_specialist(
+            project=project,
+            store=store,
+            lead=lead,
+            capabilities=hunter,
+            config=config,
+            checkpointer=checkpointer,
+            registry=reg,
+            containers=containers,
+            transport=httpx.MockTransport(search),
+        )
+        assert outcome.succeeded
+        assert outcome.report == "Checked e1."
+        assert len((await store.get_lead(lead.id)).runs) == 2
+    replies = [json.loads(str(m.content)) for m in tool_results(fake)]
+    assert [(r["adapter"], r["inputs"]) for r in replies] == [
+        ("maigret", ["e1"]),
+        ("web-search", ["e1"]),
+    ]
+
+
 async def test_org_profiler_proposes_a_registry_match_and_reuses_it_after_confirmation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

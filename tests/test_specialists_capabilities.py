@@ -6,6 +6,7 @@ from typing import override
 
 import pytest
 from fake_containers import DAEMON_DOWN, FakeContainerCli
+from fake_registry import adapters_with_holehe_keys
 from keyring.backend import KeyringBackend
 from pydantic import SecretStr
 
@@ -48,13 +49,7 @@ def registry_with_lock(tmp_path: Path, lock_text: str) -> Registry:
 
 
 def pinned_holehe_registry(tmp_path: Path, *, required_keys: str = '["hibp"]') -> Registry:
-    adapters_dir = tmp_path / "adapters"
-    for name in ("subfinder", "holehe"):
-        (adapters_dir / name).mkdir(parents=True)
-        text = (REGISTRY_FIXTURES / "adapters" / name / "manifest.toml").read_text()
-        if name == "holehe":
-            text = text.replace('required_keys = ["hibp"]', f"required_keys = {required_keys}")
-        (adapters_dir / name / "manifest.toml").write_text(text)
+    adapters_dir = adapters_with_holehe_keys(tmp_path, required_keys)
     repo = "ghcr.io/jslaw42/vante-adapter"
     lock = tmp_path / "images.lock"
     lock.write_text(
@@ -847,3 +842,25 @@ async def test_web_search_is_unavailable_without_a_search_instance() -> None:
     configured = Config.model_validate({"search": {"url": "http://localhost:8888"}})
     with_url = await capability(configured)
     assert [a.name for a in with_url.proposing_allowlist] == ["web-search"]
+
+
+@pytest.mark.parametrize(
+    ("runtime", "search", "expected"),
+    [
+        (True, False, ["maigret"]),
+        (False, True, ["web-search"]),
+        (False, False, []),
+    ],
+)
+async def test_username_hunter_uses_only_available_adapters(
+    runtime: bool, search: bool, expected: list[str]
+) -> None:
+    config = Config.model_validate({"search": {"url": "https://search.example"}} if search else {})
+    caps = await specialist_capabilities(
+        config, fixture_registry(), FakeContainerCli(not_installed=not runtime)
+    )
+    hunter = next(c for c in caps if c.specialist.name == "username-hunter")
+    assert hunter.enabled == bool(expected)
+    assert hunter.effective_accepts == ({EntityType.USERNAME} if expected else set())
+    assert [a.name for a in hunter.proposing_allowlist] == expected
+    assert [a.name for a in hunter.starting_allowlist] == expected

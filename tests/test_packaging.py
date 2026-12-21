@@ -53,6 +53,7 @@ def test_the_wheel_ships_each_manifest_and_nothing_else_from_adapters(wheel: Pat
         "vante/_adapters/archive-page/manifest.toml",
         "vante/_adapters/fetch-page/manifest.toml",
         "vante/_adapters/holehe/manifest.toml",
+        "vante/_adapters/maigret/manifest.toml",
         "vante/_adapters/subfinder/manifest.toml",
     ]
 
@@ -79,7 +80,8 @@ def test_the_installed_wheel_lists_its_container_adapters(wheel: Path, tmp_path:
         "('companies-house', 'native', True), ('crtsh', 'native', True), "
         "('dns', 'native', True), ('email-domain', 'native', True), "
         "('fetch-page', 'container', False), ('gleif', 'native', True), "
-        "('holehe', 'container', False), ('rdap', 'native', True), "
+        "('holehe', 'container', False), ('maigret', 'container', True), "
+        "('rdap', 'native', True), "
         "('subfinder', 'container', True), "
         "('web-search', 'native', True)]\n"
         "2.6.7\n"
@@ -149,3 +151,4 @@ def test_the_installed_wheel_loads_its_builtin_specialists(wheel: Path, tmp_path
     assert (
         "('org-profiler', ['organization'], ('gleif', 'companies-house', 'web-search'))" in loaded
     )
+    assert "('username-hunter', ['username'], ('maigret', 'web-search'))" in loaded
