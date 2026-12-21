@@ -29,7 +29,7 @@ def wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ROOT / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
     )
     shutil.copytree(FIXTURES / "adapters", source / "adapters")
-    for name in ("archive-page", "fetch-page"):
+    for name in ("archive-page", "fetch-page", "user-scanner"):
         directory = source / "adapters" / name
         directory.mkdir()
         shutil.copy(ROOT / "adapters" / name / "manifest.toml", directory)
@@ -55,6 +55,7 @@ def test_the_wheel_ships_each_manifest_and_nothing_else_from_adapters(wheel: Pat
         "vante/_adapters/holehe/manifest.toml",
         "vante/_adapters/maigret/manifest.toml",
         "vante/_adapters/subfinder/manifest.toml",
+        "vante/_adapters/user-scanner/manifest.toml",
     ]
 
 
@@ -83,7 +84,7 @@ def test_the_installed_wheel_lists_its_container_adapters(wheel: Path, tmp_path:
         "('holehe', 'container', False), ('maigret', 'container', True), "
         "('rdap', 'native', True), "
         "('subfinder', 'container', True), "
-        "('web-search', 'native', True)]\n"
+        "('user-scanner', 'container', False), ('web-search', 'native', True)]\n"
         "2.6.7\n"
     )
 
@@ -146,6 +147,7 @@ def test_the_installed_wheel_loads_its_builtin_specialists(wheel: Path, tmp_path
         check=True,
     ).stdout
 
+    assert "('email-recon', ['email'], ('user-scanner', 'email-domain', 'web-search'))" in loaded
     assert "('infra-mapper', ['domain', 'ip'], ('dns', 'subfinder', 'crtsh', 'rdap'))" in loaded
     assert "('page-reader', ['url'], ('archive-page', 'fetch-page'))" in loaded
     assert (
