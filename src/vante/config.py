@@ -76,6 +76,14 @@ class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class CompaniesHouseSettings(_Section):
+    """How many UK companies to look up per organization name."""
+
+    max_matches: int = Field(default=5, ge=1, le=100)
+    """How many of the search's top matches it reads profiles and officers for; the API
+    returns at most 100 per search page."""
+
+
 class DnsSettings(_Section):
     """How vante resolves names: DNS-over-HTTPS through a single resolver."""
 
@@ -628,6 +636,7 @@ class _Settings(_Section):
     """Every setting but the providers, which a layer spells partially (`_ProviderLayer`) and
     the effective config holds whole (`ProviderSettings`)."""
 
+    companies_house: CompaniesHouseSettings = CompaniesHouseSettings()
     dns: DnsSettings = DnsSettings()
     maigret: MaigretSettings = MaigretSettings()
     tracing: TracingSettings = TracingSettings()
@@ -711,6 +720,7 @@ def model_endpoint(config: Config, model: str) -> str | None:
 
 
 class _GlobalLayer(_Section):
+    companies_house: CompaniesHouseSettings = CompaniesHouseSettings()
     dns: DnsSettings = DnsSettings()
     maigret: MaigretSettings = MaigretSettings()
     tracing: TracingSettings = TracingSettings()
@@ -739,6 +749,7 @@ class _ProjectEgress(_EgressSelection):
 
 
 class _ProjectLayer(_Section):
+    companies_house: CompaniesHouseSettings = CompaniesHouseSettings()
     dns: _ProjectDnsSettings = _ProjectDnsSettings()
     maigret: MaigretSettings = MaigretSettings()
     adapters: dict[str, AdapterSettings] = {}
@@ -763,6 +774,7 @@ class _InvestigationLayer(_Section):
 class _OverridesLayer(_Section):
     """Settings CLI flags may override: non-secret settings only (ADR-0014)."""
 
+    companies_house: CompaniesHouseSettings = CompaniesHouseSettings()
     dns: _ProjectDnsSettings = _ProjectDnsSettings()
     maigret: MaigretSettings = MaigretSettings()
     tracing: TracingSettings = TracingSettings()
