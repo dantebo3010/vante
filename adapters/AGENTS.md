@@ -19,12 +19,14 @@ Each container adapter lives in `adapters/<name>/`, where `<name>` matches `[a-z
   ARG TOOL_VERSION=v2.17.0
   ```
 
-- `wrapper.py`: the wrapper, stdlib-only Python. It reads an `AdapterInput` on stdin, writes contract records as JSONL on stdout (header first) and writes the raw tool output to `/artifacts`, declared with an artifact record (ADR-0002, ADR-0016). It maps `ADAPTER_PROXY`, when set, to the tool's own proxy option, keeping it out of argv because the URL may carry credentials. When `ADAPTER_REPLAY` names a file of recorded tool output, it uses that instead of running the tool. Importing it has no side effects: host pytest imports it as `adapters.<name>.wrapper`, and ruff and ty check it like vante's code.
+- `wrapper.py`: the wrapper, stdlib-only Python. It reads an `AdapterInput` on stdin, writes contract records as JSONL on stdout (header first) and writes the raw tool output to `/artifacts`, declared with an artifact record (ADR-0002, ADR-0016). It maps `ADAPTER_PROXY`, when set, to the tool's own proxy option, keeping it out of argv because the URL may carry credentials. When `ADAPTER_REPLAY` names a file of recorded tool output, it uses that instead of running the tool. Importing it has no side effects: host pytest imports it as `adapters.<name>.wrapper` (with `importlib.import_module` when the name has a `-`), and ruff and ty check it like vante's code.
 
 Every adapter has tests in `tests/test_adapter_<name>.py`: golden tests that replay recorded tool output from `tests/fixtures/<name>/` through the wrapper and check the records against vante's contract models and ingest. `tests/fixtures/<name>/smoke.json` drives the image's smoke test in `images.yml`; its format is described above the `smoke` job there.
 
 Image tags are computed, never written by hand: `<TOOL_VERSION>-<tree>`. `TOOL_VERSION` may use letters, digits, `.`, `_` and `-`, and `<tree>` is the first 12 characters of the git tree hash of `adapters/<name>/`. Any change to the directory gives a new tag, so a published tag never changes content.
 
 Before adding an adapter, confirm the wrapped tool's license allows redistributing it in an image, and ship the license file in the image.
+
+A tool whose modules can contact the people it looks up, such as user-scanner, gets a module allowlist: `allowlist.toml` in the adapter directory names the modules the wrapper runs, each with why it can't notify the account holder. The wrapper runs no other module. Renovate never automerges such a tool's version bump (`renovate.json`), because every module has to be checked again before it merges.
 
 `.github/workflows/images.yml` builds every adapter whose tag isn't published yet, and first smoke-tests it: it runs the image hardened and without a network over its replay fixture and checks the output against the contract's JSON Schema. On PRs it only builds. On `main` it pushes to GHCR, signs the image with cosign and opens a PR that regenerates `src/vante/images.lock` from `adapters/`. Each run reconciles all adapters, so a cancelled run is caught up by the next one; run the workflow manually to force that.
