@@ -20,6 +20,8 @@ uv run pre-commit run --all-files
 uv run pytest
 ```
 
+To measure branch coverage locally, run `uv run pytest --cov`. It reports coverage for the `vante` package and fails below the floor configured in `pyproject.toml`; the report stays on your machine. Plain `uv run pytest` does not measure coverage.
+
 Tests must not touch the network; pytest-socket blocks it.
 
 ## Workflow
